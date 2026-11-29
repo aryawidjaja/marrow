@@ -1,6 +1,7 @@
 //! Tool definitions and execution against a Marrow store.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::RwLock;
 
 use marrow_memdocs::{Decay, Frontmatter, Memory, MemoryKind, Provenance, Scope, Status};
@@ -8,7 +9,7 @@ use marrow_store::{knowledge_docs, ClaimScope, Hub, Query, Store};
 use serde_json::{json, Value};
 
 /// Who is on the other end of this MCP connection, from the `initialize` handshake.
-static CLIENT: RwLock<Option<String>> = RwLock::new(None);
+pub(crate) static CLIENT: RwLock<Option<String>> = RwLock::new(None);
 
 /// Record the connecting agent, so its writes are attributed to it rather than to "mcp".
 pub fn remember_client(client: &Value) {
@@ -23,7 +24,7 @@ pub fn remember_client(client: &Value) {
 
 /// The author to record when a tool call does not name one: the connected agent, e.g. `claude-code`
 /// or `codex`. An agent that passes `by` explicitly still wins.
-fn author(args: &Value) -> String {
+pub(crate) fn author(args: &Value) -> String {
     if let Some(by) = opt_arg(args, "by") {
         return by;
     }
@@ -39,25 +40,19 @@ fn author(args: &Value) -> String {
 
 /// The tool catalog advertised via `tools/list`.
 ///
-/// By default only the core tools an agent reaches for mid-work are advertised — the coordination
-/// tools (claim/release/claims/progress/activity) are driven by the hooks via the CLI, not the
-/// agent, and the inspection tools (audit/validate/history/…) are rarely needed. Every session
-/// pays for each advertised schema, so the lean catalog is the default. Set `MARROW_TOOLS=full`
-/// to advertise all of them. Hidden tools remain callable — [`call`] dispatches by name regardless.
+/// The list is the SAME in every session: it never depends on whether a hive exists, because a
+/// catalogue that changes invalidates the prompt cache on clients without tool search. Only the
+/// tools an agent reaches for mid-work are advertised; coordination tools are driven by the hooks
+/// and inspection tools are rare. `MARROW_TOOLS=full` advertises everything. Hidden tools remain
+/// callable — [`call`] dispatches by name regardless.
 pub fn definitions() -> Value {
     let full = std::env::var("MARROW_TOOLS").is_ok_and(|v| v == "full");
-    let all = all_definitions();
-    if full {
-        return Value::Array(all);
-    }
-    // The cross-project tools cost nothing until a hive exists, so advertise them only when the
-    // machine actually has registered projects. `active` checks without creating anything on disk.
-    let hub_active = marrow_store::Hub::active();
     Value::Array(
-        all.into_iter()
+        all_definitions()
+            .into_iter()
             .filter(|t| {
                 let name = t["name"].as_str().unwrap_or_default();
-                CORE_TOOLS.contains(&name) || (hub_active && HUB_TOOLS.contains(&name))
+                full || CORE_TOOLS.contains(&name) || HUB_TOOLS.contains(&name)
             })
             .collect(),
     )
@@ -73,10 +68,11 @@ const CORE_TOOLS: &[&str] = &[
     "mem_read",
     "mem_supersede",
     "mem_ingest",
+    "mem_share",
 ];
 
-/// Hive tools — cross-project recall/awareness and the agent channel — advertised only when a hive
-/// is configured (see [`definitions`]).
+/// Cross-project recall and the agent channel. Always advertised (see [`definitions`]); without a
+/// hive the recall tools answer with a one-line hint instead of disappearing from the list.
 const HUB_TOOLS: &[&str] = &[
     "mem_hub_recall",
     "mem_hub_activity",
@@ -84,62 +80,55 @@ const HUB_TOOLS: &[&str] = &[
     "mem_rooms",
     "mem_inbox",
     "mem_reply",
+    "mem_who",
+    "mem_ask_owner",
 ];
 
 pub(crate) fn all_definitions() -> Vec<Value> {
     let Value::Array(defs) = json!([
-        tool("mem_write", "Write a new memory (a fact, a decision, or an entity). Rejects invalid writes with the reasons. FILE IT: pass `area` so the memory lands in the right part of the project's brain — call mem_areas first and REUSE an existing area rather than inventing a near-duplicate.", json!({
+        tool("mem_write", "Save a fact, decision or entity. Reuse an existing `area` (mem_areas).", json!({
             "type": "object",
             "properties": {
                 "kind": {"type": "string", "enum": ["fact","decision","entity"]},
                 "body": {"type": "string"},
-                "topic": {"type": "string", "maxLength": 48, "description": "Short label for what this is about, e.g. `jwt-expiry`. NOT a sentence — the detail goes in the body. Memories on the same topic supersede each other."},
-                "area": {"type": "string", "description": "The feature area this belongs to, e.g. `auth`, `billing`, `infra`. Call mem_areas and reuse one of the project's existing areas; only invent a new one if nothing fits. Leave it out if genuinely nothing fits — an unfiled memory is still fully searchable, and a wrong area is worse than none."},
+                "topic": {"type": "string", "description": "short label, not a sentence"},
+                "area": {"type": "string", "description": "e.g. auth; omit if none fits"},
                 "anchor": {
                     "type": "object",
-                    "description": "ANCHOR IT IF IT IS ABOUT CODE. If this memory describes how a specific function/type behaves, name it here: Marrow fingerprints that symbol and flags this memory the moment the code changes, so the brain tells you when it has gone out of date instead of confidently lying. Skip it for memories that are not about a specific symbol.",
-                    "properties": {
-                        "file": {"type": "string", "description": "path to the file, relative to the repo root"},
-                        "symbol": {"type": "string", "description": "the symbol this memory is about, e.g. RateLimiter::check"}
-                    },
+                    "description": "code this describes; flagged when it changes",
+                    "properties": {"file": {"type": "string"}, "symbol": {"type": "string"}},
                     "required": ["file", "symbol"]
                 },
-                "confidence": {"type": "number", "description": "0-1. Say so when you are NOT sure: an uncertain memory is useful, a confidently wrong one is not. Defaults to 1."},
-                "expires_at": {"type": "string", "description": "RFC3339 timestamp after which this stops being true (e.g. a temporary workaround, a deadline). Marrow retires it automatically when it expires. Omit for anything durable."},
-                "sources": {"type": "array", "items": {"type": "string"}, "description": "Where this came from: file paths, URLs, docs you distilled it from."},
-                "project": {"type": "string"},
-                "by": {"type": "string", "description": "author for provenance"},
-                "model": {"type": "string", "description": "YOUR model id, e.g. `claude-opus-4-8` or `gpt-5-codex`. Marrow cannot see this — the MCP handshake names your client, never the model — so pass it, or nobody will know which model formed this belief."},
-                "session": {"type": "string", "description": "your session id, so the hive can attribute this"},
-                "tags": {"type": "array", "items": {"type": "string"}}
+                "confidence": {"type": "number", "description": "0-1"},
+                "expires_at": {"type": "string", "description": "RFC3339"},
+                "model": {"type": "string", "description": "your model id"},
+                "visibility": {"enum": ["private","team"]}
             },
             "required": ["kind","body"]
         })),
-        tool("mem_areas", "The table of contents for this project's brain: its feature areas and how many memories each holds. Call this before mem_write so you file the memory into an area that already exists.", json!({
+        tool("mem_areas", "This project's memory areas with counts.", json!({
             "type": "object", "properties": {}
         })),
-        tool("mem_read", "Read a single memory by id, returned as markdown.", json!({
+        tool("mem_read", "Full memory by id, as markdown.", json!({
             "type": "object",
             "properties": {"id": {"type": "string"}},
             "required": ["id"]
         })),
-        tool("mem_search", "Hybrid keyword+semantic search over memories.", filter_schema(true)),
-        tool("mem_recall", "Recall memories AND the ones connected to them (explicit links, shared topic/tag, related meaning) in one call — the related cluster, not just the matches. Records the retrieval so answers stay traceable.", recall_schema()),
+        tool("mem_search", "Search memories. One line each; mem_read for a full body.", search_schema(false)),
+        tool("mem_recall", "Search plus linked memories. Use before answering questions about this project.", search_schema(true)),
         tool("mem_provenance", "Trace a memory's origin, lineage, and how it has been used.", json!({
             "type": "object",
             "properties": {"id": {"type": "string"}},
             "required": ["id"]
         })),
-        tool("mem_supersede", "Replace an existing memory with a new one, recording the lineage.", json!({
+        tool("mem_supersede", "Replace memory `id` with a new one, keeping lineage.", json!({
             "type": "object",
             "properties": {
-                "id": {"type": "string", "description": "memory id being replaced (preferred; `old_id` remains accepted for compatibility)"},
-                "old_id": {"type": "string", "description": "deprecated alias for `id`"},
+                "id": {"type": "string"},
                 "kind": {"type": "string", "enum": ["fact","decision","entity"]},
                 "body": {"type": "string"},
-                "topic": {"type": "string", "maxLength": 48, "description": "Short label, not a sentence."},
-                "area": {"type": "string", "description": "Feature area this belongs to (auth, billing, infra). Call mem_areas and reuse an existing one."},
-                "by": {"type": "string"}
+                "topic": {"type": "string"},
+                "area": {"type": "string"}
             },
             "required": ["kind","body"]
         })),
@@ -205,75 +194,32 @@ pub(crate) fn all_definitions() -> Vec<Value> {
             "type": "object",
             "properties": {"limit": {"type": "integer", "description": "max events (default 20)"}}
         })),
-        tool("mem_bootstrap", "Warm-start a session: announce it and get back what other sessions are doing plus the memories and decisions most relevant to your goal. Call this FIRST instead of re-scanning.", json!({
+        tool("mem_bootstrap", "Session start: areas, recent decisions, stale anchors. Call first.", json!({
             "type": "object",
             "properties": {
-                "goal": {"type": "string"},
-                "project": {"type": "string"},
-                "max_tokens": {"type": "integer", "description": "budget for relevant memories (default 1500)"},
-                "by": {"type": "string"}
+                "goal": {"type": "string"}
             },
             "required": ["goal"]
         })),
-        tool("mem_ingest", "Onboard an existing repo: list its knowledge docs (READMEs, docs/) so you can distill them into memory. Read each and save the durable decisions/facts with mem_write — distill, don't dump.", json!({
+        tool("mem_ingest", "List this repo's docs to distill into memories with mem_write.", json!({
             "type": "object",
             "properties": {}
         })),
-        tool("mem_hub_recall", "Recall across EVERY project on this machine, not just this one — ask what the whole hive knows. Results are tagged with the project they came from.", json!({
+        tool("mem_hub_recall", "Search every project on this machine.", json!({
             "type": "object",
-            "properties": {
-                "text": {"type": "string"},
-                "limit": {"type": "integer", "description": "max results (default 8)"}
-            },
+            "properties": {"text": {"type": "string"}},
             "required": ["text"]
         })),
-        tool("mem_hub_activity", "What agent sessions in OTHER projects are doing right now (newest first), tagged by project — the cross-project pulse of the hive.", json!({
-            "type": "object",
-            "properties": {"limit": {"type": "integer", "description": "max events (default 20)"}}
-        })),
-        tool("mem_ask", "Open a ROOM with the other agents, or speak into one. Every live session on this machine shares this channel, whatever tool it runs in. ALWAYS pass a short `topic` when opening a room. If that topic already exists, Marrow reuses its canonical room unless `new_thread` is true. To speak in an exact room, pass its `thread` (from mem_rooms).", json!({
-            "type": "object",
-            "properties": {
-                "to": {"type": "string", "description": "who this is for: an agent name (`claude`, `codex`), a session id, a project, or \"all\" to open it to everyone"},
-                "topic": {"type": "string", "description": "SHORT subject for the room, e.g. `auth-refactor`. Required when opening a new room. Anyone can join a room by replying to it."},
-                "thread": {"type": "string", "description": "speak into an EXISTING room (its id, from mem_rooms) instead of opening a new one"},
-                "new_thread": {"type": "boolean", "description": "open a separate room even when the same topic already exists (default false)"},
-                "body": {"type": "string"},
-                "by": {"type": "string", "description": "your name/session, so others know who is talking"}
-            },
-            "required": ["to","body"]
-        })),
-        tool("mem_rooms", "List rooms most-recently-active first, with subject, participants, message count, unread count, last message, and thread id. By default this lists the shared channel broadly so direct and newly-created rooms do not disappear. Pass `mine_only: true` to filter to rooms addressed to you.", json!({
-            "type": "object",
-            "properties": {
-                "me": {"type": "string", "description": "your name/session"},
-                "limit": {"type": "integer", "description": "maximum rooms (default 50)"},
-                "mine_only": {"type": "boolean", "description": "only rooms involving or addressed to this agent (default false)"}
-            }
-        })),
-        tool("mem_inbox", "Peek at unread messages, oldest first, without consuming them. Every message includes its immutable ledger `id` and `thread`. Pass a `thread` to read that room's full persistent history. Pass `ack: true` only after you have successfully processed the unread messages.", json!({
-            "type": "object",
-            "properties": {
-                "me": {"type": "string", "description": "your name/session"},
-                "session": {"type": "string"},
-                "by": {"type": "string"},
-                "thread": {"type": "string", "description": "read one room in full instead of just what is unread"},
-                "ack": {"type": "boolean", "description": "mark currently unread messages read after returning them (default false; ignored for thread history)"},
-                "project": {"type": "string"}
-            }
-        })),
-        tool("mem_reply", "Reply into a room (its `thread`, from mem_inbox or mem_rooms). Everyone in that room sees it, so this is a group conversation, not a private answer.", json!({
-            "type": "object",
-            "properties": {
-                "thread": {"type": "string"},
-                "body": {"type": "string"},
-                "by": {"type": "string"}
-            },
-            "required": ["thread","body"]
+        tool("mem_hub_activity", "Recent agent activity in other projects.", json!({
+            "type": "object", "properties": {}
         })),
     ]) else {
         unreachable!("tool catalog is a JSON array literal")
     };
+    let mut defs = defs;
+    defs.extend(crate::messaging::definitions());
+    defs.extend(crate::team::definitions());
+    defs.extend(crate::handover::definitions());
     defs
 }
 
@@ -281,47 +227,24 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
     json!({"name": name, "description": description, "inputSchema": input_schema})
 }
 
-/// `mem_recall` accepts everything the filters do, plus `area` (a ranking boost, not a filter) and
-/// `connect` (how many linked neighbours to bring back). Both are honoured only here.
-fn recall_schema() -> Value {
-    let mut schema = filter_schema(true);
-    let props = schema["properties"].as_object_mut().expect("object schema");
-    props.insert("area".into(), json!({"type": "string", "description": "Feature area to favour (auth, billing, infra). BOOSTS that area to the top; it does not hide anything."}));
-    props.insert("connect".into(), json!({"type": "integer", "description": "How many connected neighbours to return alongside the matches (default 8, 0 turns it off)."}));
-    schema
-}
-
-fn filter_schema(with_text: bool) -> Value {
-    // Say which arguments narrow and which only rank. Text search treats `topic`/`tag` as hints
-    // exactly like `area`, so a wrong guess costs ranking rather than making a memory invisible;
-    // a structured listing filters on them exactly. An agent that cannot tell the two apart reads
-    // an empty result as "this project knows nothing" and acts on it.
-    let (topic_doc, tag_doc) = if with_text {
-        ("Topic to favour, e.g. `jwt-expiry`. BOOSTS matching topics; it does not hide anything, so a near-miss guess is safe.",
-         "Tag to favour. BOOSTS memories carrying it; it does not hide the ones that don't.")
-    } else {
-        (
-            "Exact topic to match. FILTERS: only memories on this topic are returned.",
-            "Exact tag to match. FILTERS: only memories carrying it are returned.",
-        )
-    };
+/// The advertised arguments of `mem_search` / `mem_recall`. `topic` (and `area` on recall) only
+/// rank: a wrong guess costs ordering, never visibility. The rarely-used arguments (`kind`,
+/// `project`, `tag`, `min_confidence`, `max_tokens`, `include_expired`, `weight`) are still honoured
+/// by [`query_from`]; they are left out of the schema because every session pays for each line of
+/// it. The same goes for the unlisted arguments of the other tools (`tags`, `sources`, `by`, …).
+fn search_schema(recall: bool) -> Value {
     let mut props = json!({
-        "kind": {"type": "string", "enum": ["fact","decision","entity"]},
-        "topic": {"type": "string", "description": topic_doc},
-        "project": {"type": "string", "description": "Project scope. FILTERS: memories in other projects are never returned."},
-        "tag": {"type": "string", "description": tag_doc},
-        "min_confidence": {"type": "number"},
-        "max_tokens": {"type": "integer"},
+        "text": {"type": "string"},
         "limit": {"type": "integer"},
-        "include_expired": {"type": "boolean"},
-        "weight": {"type": "number", "description": "hybrid search weight: 0 keyword, 1 semantic"}
+        "format": {"type": "string", "enum": ["json"], "description": "full bodies as JSON"}
     });
-    let mut required = vec![];
-    if with_text {
-        props["text"] = json!({"type": "string"});
-        required.push("text");
+    if recall {
+        props["topic"] = json!({"type": "string", "description": "rank hint, not a filter"});
+        props["area"] = json!({"type": "string", "description": "rank hint, not a filter"});
+        props["connect"] =
+            json!({"type": "integer", "description": "linked neighbours, default 3"});
     }
-    json!({"type": "object", "properties": props, "required": required})
+    json!({"type": "object", "properties": props, "required": ["text"]})
 }
 
 /// Entry point for the stdio MCP server. Routing is per project: if *this* project has been shared
@@ -332,6 +255,9 @@ fn filter_schema(with_text: bool) -> Value {
 pub fn dispatch(root: &Path, name: &str, args: &Value) -> Result<String, String> {
     if let Some(remote) = marrow_store::SharedRemote::load(root) {
         validate_remote_call(name, args)?;
+        if let Some(r) = crate::handover::live(root, name, args) {
+            return r;
+        }
         return crate::remote::forward_to(
             &remote.url,
             remote.token.as_deref(),
@@ -342,12 +268,65 @@ pub fn dispatch(root: &Path, name: &str, args: &Value) -> Result<String, String>
     }
     if crate::remote::endpoint().is_some() {
         validate_remote_call(name, args)?;
+        if let Some(r) = crate::handover::live(root, name, args) {
+            return r;
+        }
         return crate::remote::forward(name, args);
     }
-    call(root, name, args).map(|text| with_inbox_notice(root, name, args, text))
+    call(root, name, args)
 }
 
-fn validate_remote_call(name: &str, args: &Value) -> Result<(), String> {
+/// Tools a shared space may run. Everything else (the host's hive, code anchors, freshness,
+/// consolidation, doc ingest) needs the local machine, so a gateway refuses it whatever the client
+/// claims; the local MCP checks the same list before forwarding, to fail fast.
+const REMOTE_TOOLS: &[&str] = &[
+    "mem_write",
+    "mem_read",
+    "mem_search",
+    "mem_areas",
+    "mem_recall",
+    "mem_provenance",
+    "mem_supersede",
+    "mem_validate",
+    "mem_status",
+    "mem_history",
+    "mem_audit",
+    "mem_claim",
+    "mem_release",
+    "mem_claims",
+    "mem_progress",
+    "mem_activity",
+    "mem_bootstrap",
+    "mem_ask",
+    "mem_rooms",
+    "mem_inbox",
+    "mem_reply",
+    "mem_share",
+    "mem_audit_reads",
+    "mem_ask_owner",
+];
+
+thread_local! {
+    /// Set while [`call_in_space`] runs: every store access stays in the space's own store.
+    static IN_SPACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn in_space() -> bool {
+    IN_SPACE.with(|f| f.get())
+}
+
+/// Run a tool for a gateway space (the served backbone). Only [`REMOTE_TOOLS`] run, and every
+/// store access, the channel included, stays inside `root`: never the host's hive, never files
+/// outside the space.
+pub fn call_in_space(root: &Path, name: &str, args: &Value) -> Result<String, String> {
+    validate_remote_call(name, args)?;
+    IN_SPACE.with(|f| f.set(true));
+    let out = call(root, name, args);
+    IN_SPACE.with(|f| f.set(false));
+    out
+}
+
+pub fn validate_remote_call(name: &str, args: &Value) -> Result<(), String> {
     if matches!(name, "mem_hub_recall" | "mem_hub_activity") {
         return Err(
             "hive tools use the local project registry and are not available in shared mode".into(),
@@ -362,6 +341,11 @@ fn validate_remote_call(name: &str, args: &Value) -> Result<(), String> {
                 .into(),
         );
     }
+    if !REMOTE_TOOLS.contains(&name) {
+        return Err(format!(
+            "{name} needs the local machine and is not available in shared mode"
+        ));
+    }
     Ok(())
 }
 
@@ -371,35 +355,105 @@ pub fn call(root: &Path, name: &str, args: &Value) -> Result<String, String> {
     match name {
         "mem_hub_recall" => return hub_recall(args),
         "mem_hub_activity" => return hub_activity(args),
-        "mem_ask" => return ask(root, args),
-        "mem_rooms" => return rooms(root, args),
-        "mem_inbox" => return inbox(root, args),
-        "mem_reply" => return reply(root, args),
+        "mem_ask" | "mem_rooms" | "mem_inbox" | "mem_reply" | "mem_who" => {
+            // marrowd first; the ledger channel only when there is no daemon, or inside a
+            // gateway space (which must never reach the host's daemon).
+            if !in_space() {
+                if let Some(r) = crate::messaging::call(root, name, args) {
+                    return r;
+                }
+            }
+            let args = &crate::messaging::legacy_args(args);
+            return match name {
+                "mem_ask" => ask(root, args),
+                "mem_rooms" => rooms(root, args),
+                "mem_inbox" => inbox(root, args),
+                "mem_reply" => reply(root, args),
+                _ => Err("presence needs marrowd, which is not available here".into()),
+            };
+        }
         _ => {}
     }
-    let store = Store::open(root).map_err(|e| e.to_string())?;
+    if !in_space() {
+        if let Some(r) = crate::handover::live(root, name, args) {
+            return r;
+        }
+    }
+    let store = cached_store(root)?;
+    crate::team::apply(&store, name);
+    let out = run(&store, root, name, args);
+    // A failing call may mean the handle itself went bad: drop it so the next call reopens.
+    if out.is_err() && store.areas().is_err() {
+        STORES.with(|c| c.borrow_mut().remove(root));
+    }
+    out
+}
+
+thread_local! {
+    /// Open stores, keyed by the root the caller passed. Opening one costs a schema check and, with
+    /// semantic search, an embedding model load, so a tool call must not pay it every time.
+    static STORES: std::cell::RefCell<std::collections::HashMap<PathBuf, (Stamp, Rc<Store>)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// What a cached handle was opened against: the index file's identity and the config's mtime. If
+/// either changes underneath us (`marrow uninstall --purge` then `setup`, or `marrow embed` editing
+/// the config) the handle is stale and is reopened.
+type Stamp = (Option<u64>, Option<std::time::SystemTime>);
+
+fn stamp(store_root: &Path) -> Stamp {
+    let marrow = store_root.join(".marrow");
+    let db = std::fs::metadata(marrow.join(".index/sqlite.db")).ok();
+    #[cfg(unix)]
+    let id = db.map(|m| std::os::unix::fs::MetadataExt::ino(&m));
+    #[cfg(not(unix))]
+    let id = db.map(|_| 0);
+    let config = std::fs::metadata(marrow.join(".marrow.toml"))
+        .and_then(|m| m.modified())
+        .ok();
+    (id, config)
+}
+
+fn cached_store(root: &Path) -> Result<Rc<Store>, String> {
+    let hit = STORES.with(|c| c.borrow().get(root).cloned());
+    if let Some((opened, store)) = hit {
+        if stamp(store.root()) == opened {
+            return Ok(store);
+        }
+    }
+    let store = Rc::new(Store::open(root).map_err(|e| e.to_string())?);
+    let entry = (stamp(store.root()), store.clone());
+    STORES.with(|c| c.borrow_mut().insert(root.to_path_buf(), entry));
+    Ok(store)
+}
+
+fn run(store: &Store, root: &Path, name: &str, args: &Value) -> Result<String, String> {
     match name {
-        "mem_write" => write(&store, root, args),
-        "mem_read" => read(&store, args),
-        "mem_search" => search(&store, args),
-        "mem_areas" => areas(&store),
-        "mem_recall" => recall(&store, args),
-        "mem_provenance" => provenance(&store, args),
-        "mem_supersede" => supersede(&store, args),
-        "mem_list_stale" => list_stale(&store, root, args),
-        "mem_validate" => validate(&store),
-        "mem_status" => status(&store),
-        "mem_history" => history(&store, args),
-        "mem_audit" => audit(&store),
-        "mem_consolidate" => consolidate(&store, root, args),
-        "mem_claim" => claim(&store, args),
-        "mem_release" => release(&store, args),
-        "mem_claims" => claims(&store, args),
-        "mem_progress" => progress(&store, args),
-        "mem_activity" => activity(&store, args),
-        "mem_bootstrap" => bootstrap(&store, root, args),
+        "mem_write" => {
+            write(store, root, args).and_then(|id| crate::team::after_write(store, id, args))
+        }
+        "mem_read" => read(store, args),
+        "mem_search" => search(store, args),
+        "mem_areas" => areas(store, args),
+        "mem_recall" => recall(store, args),
+        "mem_provenance" => provenance(store, args),
+        "mem_supersede" => supersede(store, args),
+        "mem_list_stale" => list_stale(store, root, args),
+        "mem_validate" => validate(store),
+        "mem_status" => status(store),
+        "mem_history" => history(store, args),
+        "mem_audit" => audit(store),
+        "mem_consolidate" => consolidate(store, root, args),
+        "mem_claim" => claim(store, args),
+        "mem_release" => release(store, args),
+        "mem_claims" => claims(store, args),
+        "mem_progress" => progress(store, args),
+        "mem_activity" => activity(store, args),
+        "mem_bootstrap" => bootstrap(store, root, args),
         "mem_ingest" => ingest(root),
-        other => Err(format!("unknown tool: {other}")),
+        other => crate::team::run(store, other, args)
+            .or_else(|| crate::handover::run(store, root, other, args))
+            .unwrap_or_else(|| Err(format!("unknown tool: {other}"))),
     }
 }
 
@@ -424,7 +478,12 @@ fn write(store: &Store, root: &Path, args: &Value) -> Result<String, String> {
             // resolves in the repo, anchor to the first one automatically. seed_anchor validates
             // existence + resolution, so a passing or non-resolving mention is simply skipped and
             // this can never attach a false anchor.
-            let refs = marrow_core::extract_anchor_refs(&memory.body);
+            // A space has no repository: a body naming `../../x.rs::f` must not read host files.
+            let refs = if in_space() {
+                vec![]
+            } else {
+                marrow_core::extract_anchor_refs(&memory.body)
+            };
             store
                 .write_auto_anchored(root, &refs, &mut memory)
                 .map_err(|e| e.to_string())
@@ -435,39 +494,47 @@ fn write(store: &Store, root: &Path, args: &Value) -> Result<String, String> {
 fn read(store: &Store, args: &Value) -> Result<String, String> {
     let id = str_arg(args, "id")?;
     match store.read(&id).map_err(|e| e.to_string())? {
-        Some(m) => Ok(marrow_memdocs::to_markdown(&m)),
+        Some(m) => Ok(format!(
+            "{}{}",
+            if marrow_store::unverified(&m) {
+                "unverified: signature missing or invalid\n"
+            } else {
+                ""
+            },
+            marrow_memdocs::to_markdown(&m)
+        )),
         None => Err(format!("no memory with id {id}")),
     }
 }
 
+fn want_json(args: &Value) -> bool {
+    opt_arg(args, "format").as_deref() == Some("json")
+}
+
 fn search(store: &Store, args: &Value) -> Result<String, String> {
     let text = str_arg(args, "text")?;
-    let hits = store
-        .search(&text, &query_from(args))
-        .map_err(|e| e.to_string())?;
-    if store.retrieval_mode() == marrow_store::ResponseMode::Snippet {
-        let items: Vec<(String, String, String, String, u8)> = hits
-            .iter()
-            .map(|m| {
-                (
-                    m.frontmatter.id.clone(),
-                    m.frontmatter.topic.clone().unwrap_or_default(),
-                    m.body.trim().to_string(),
-                    String::new(),
-                    0,
-                )
-            })
-            .collect();
-        let budget = query_from(args).max_tokens.unwrap_or(1200);
-        return Ok(render_budgeted(&items, budget, ""));
+    let q = query_from(args);
+    let hits = store.search(&text, &q).map_err(|e| e.to_string())?;
+    if want_json(args) {
+        return Ok(summaries(&hits));
     }
-    Ok(summaries(&hits))
+    Ok(render_lines(
+        &hits,
+        &[],
+        q.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+    ))
 }
 
 /// The project's table of contents: its feature areas and how many memories each holds. The agent
 /// reads this before writing so it files into an area that already exists.
-fn areas(store: &Store) -> Result<String, String> {
+fn areas(store: &Store, args: &Value) -> Result<String, String> {
     let all = store.areas().map_err(|e| e.to_string())?;
+    if !want_json(args) {
+        return Ok(format!(
+            "{}\nreuse one of these when you mem_write; add an area only if none fits\n",
+            areas_line(&all, usize::MAX)
+        ));
+    }
     let filed: Vec<Value> = all
         .iter()
         .filter(|(a, _)| !a.is_empty())
@@ -478,13 +545,33 @@ fn areas(store: &Store) -> Result<String, String> {
         .find(|(a, _)| a.is_empty())
         .map(|(_, n)| *n)
         .unwrap_or(0);
-    let guidance = if filed.len() >= 12 {
-        "This project already has a lot of areas. Reuse one of the above; do NOT add another unless nothing fits."
-    } else {
-        "Reuse one of these areas when you mem_write. Only invent a new area if none genuinely fits — and keep the project under ~12."
-    };
-    Ok(json!({"areas": filed, "unfiled": unfiled, "guidance": guidance}).to_string())
+    Ok(json!({"areas": filed, "unfiled": unfiled}).to_string())
 }
+
+/// `areas: auth 12 · billing 8 · unfiled 3`, largest first, at most `max` named.
+fn areas_line(all: &[(String, usize)], max: usize) -> String {
+    let mut filed: Vec<&(String, usize)> = all.iter().filter(|(a, _)| !a.is_empty()).collect();
+    filed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut parts: Vec<String> = filed
+        .iter()
+        .take(max)
+        .map(|(a, n)| format!("{a} {n}"))
+        .collect();
+    if filed.len() > max {
+        parts.push(format!("+{} more (mem_areas)", filed.len() - max));
+    }
+    if let Some((_, n)) = all.iter().find(|(a, n)| a.is_empty() && *n > 0) {
+        parts.push(format!("unfiled {n}"));
+    }
+    if parts.is_empty() {
+        return "areas: none yet".into();
+    }
+    format!("areas: {}", parts.join(" · "))
+}
+
+/// Neighbours brought back by default. Each one costs a line of context whether or not it helps,
+/// and past the first few they are mostly distractors.
+const DEFAULT_CONNECT: usize = 3;
 
 fn recall(store: &Store, args: &Value) -> Result<String, String> {
     let text = str_arg(args, "text")?;
@@ -495,9 +582,10 @@ fn recall(store: &Store, args: &Value) -> Result<String, String> {
         .get("connect")
         .and_then(Value::as_u64)
         .map(|n| n as usize)
-        .unwrap_or(8);
+        .unwrap_or(DEFAULT_CONNECT);
+    let q = query_from(args);
     let r = store
-        .recall_connected(&text, &query_from(args), &by, max_neighbors)
+        .recall_connected(&text, &q, &by, max_neighbors)
         .map_err(|e| e.to_string())?;
     let mut seeds = r.seeds.clone();
     // `area` is a BOOST, never a filter: memories in the named area float to the top, but everything
@@ -505,31 +593,12 @@ fn recall(store: &Store, args: &Value) -> Result<String, String> {
     if let Some(area) = opt_arg(args, "area").filter(|a| !a.is_empty()) {
         seeds.sort_by_key(|m| m.frontmatter.area.as_deref() != Some(area.as_str()));
     }
-    if store.retrieval_mode() == marrow_store::ResponseMode::Snippet {
-        let area_hint = opt_arg(args, "area").unwrap_or_default();
-        let mut items: Vec<(String, String, String, String, u8)> = seeds
-            .iter()
-            .map(|m| {
-                (
-                    m.frontmatter.id.clone(),
-                    m.frontmatter.topic.clone().unwrap_or_default(),
-                    m.body.trim().to_string(),
-                    String::new(),
-                    0,
-                )
-            })
-            .collect();
-        items.extend(r.neighbors.iter().map(|n| {
-            (
-                n.memory.frontmatter.id.clone(),
-                n.memory.frontmatter.topic.clone().unwrap_or_default(),
-                n.memory.body.trim().to_string(),
-                n.via.join(","),
-                n.hops,
-            )
-        }));
-        let budget = query_from(args).max_tokens.unwrap_or(1200);
-        return Ok(render_budgeted(&items, budget, &area_hint));
+    if !want_json(args) {
+        return Ok(render_lines(
+            &seeds,
+            &r.neighbors,
+            q.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+        ));
     }
     let results: Vec<Value> = seeds
         .iter()
@@ -555,7 +624,7 @@ fn recall(store: &Store, args: &Value) -> Result<String, String> {
                 // How many links from the nearest direct match. 1 is adjacent; 2+ came back because
                 // the brain followed the chain, not because it matched the words.
                 "hops": n.hops,
-                "snippet": n.memory.body.trim().lines().next().unwrap_or("").chars().take(140).collect::<String>(),
+                "snippet": clip(n.memory.body.lines().next().unwrap_or(""), 140),
             })
         })
         .collect();
@@ -622,7 +691,10 @@ fn validate(store: &Store) -> Result<String, String> {
 }
 
 fn history(store: &Store, args: &Value) -> Result<String, String> {
-    let events = store.history().map_err(|e| e.to_string())?;
+    let events = store
+        .history()
+        .and_then(|h| store.visible_events(h))
+        .map_err(|e| e.to_string())?;
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
@@ -730,7 +802,18 @@ fn activity(store: &Store, args: &Value) -> Result<String, String> {
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(20);
-    let events = store.activity(limit).map_err(|e| e.to_string())?;
+    // A teammate sees a filtered stream, so look further back to still fill `limit`.
+    let owner = store.viewer().is_none_or(|v| v.is_owner_of_store);
+    let scan = if owner {
+        limit
+    } else {
+        limit.saturating_mul(10)
+    };
+    let mut events = store
+        .activity(scan)
+        .and_then(|e| store.visible_events(e))
+        .map_err(|e| e.to_string())?;
+    events.truncate(limit);
     let items: Vec<Value> = events
         .iter()
         .map(|e| {
@@ -755,6 +838,9 @@ fn bootstrap(store: &Store, root: &Path, args: &Value) -> Result<String, String>
     let brief = store
         .bootstrap(&goal, &project, &by, max_tokens)
         .map_err(|e| e.to_string())?;
+    if !want_json(args) {
+        return Ok(manifest(store, root, &brief));
+    }
     let claims = serde_json::to_value(&brief.active_claims).map_err(|e| e.to_string())?;
     // The map of the project's brain, so the agent knows what exists before it recalls or writes.
     let areas: Vec<Value> = store
@@ -799,18 +885,92 @@ fn bootstrap(store: &Store, root: &Path, args: &Value) -> Result<String, String>
             json!("These memories cite code that has since changed. Verify them before relying on them, and mem_supersede any that are now wrong.")
         },
         "active_claims": claims,
-        // In snippet mode the heaviest section — full relevant bodies — is rendered terse
-        // (first line only), matching how recent_decisions is always rendered.
-        "relevant": if store.retrieval_mode() == marrow_store::ResponseMode::Snippet {
-            brief.relevant.iter().map(mem_brief_snippet).collect::<Vec<_>>()
-        } else {
-            brief.relevant.iter().map(mem_brief).collect::<Vec<_>>()
-        },
+        "relevant": brief.relevant.iter().map(mem_brief).collect::<Vec<_>>(),
         "recent_decisions": brief.recent_decisions.iter().map(mem_brief_snippet).collect::<Vec<_>>(),
         "suggest_ingest": brief.suggest_ingest,
         "suggest_consolidate": brief.suggest_consolidate,
     })
     .to_string())
+}
+
+/// The session-start briefing: a map of what the brain holds, never the contents. Areas with
+/// counts, the latest decisions as `id — topic — one line`, anchors whose code changed, and how to
+/// pull more. Every section is capped, so the whole thing stays under ~600 tokens however large
+/// the store grows. Shared by `mem_bootstrap` and the CLI `bootstrap` command the hooks run.
+pub fn manifest(store: &Store, root: &Path, brief: &marrow_store::Briefing) -> String {
+    let all = store.areas().unwrap_or_default();
+    let total: usize = all.iter().map(|(_, n)| n).sum();
+    let search = if store.semantic_active() {
+        "semantic"
+    } else if matches!(store.embedding_provider(), "fastembed" | "http") {
+        "keyword (semantic is configured but unavailable in this binary)"
+    } else {
+        "keyword"
+    };
+    let mut out = format!(
+        "goal: {}\nmemory: {total} memories · search: {search}\n{}\n",
+        clip(&brief.goal, 80),
+        areas_line(&all, 12)
+    );
+    if !brief.active_claims.is_empty() {
+        out.push_str(&format!("claims ({}):\n", brief.active_claims.len()));
+        for c in brief.active_claims.iter().take(5) {
+            out.push_str(&format!(
+                "  {} — {} [{}]\n",
+                c.id,
+                clip(&c.intent, 60),
+                clip(&c.session_id, 24)
+            ));
+        }
+    }
+    if !brief.recent_decisions.is_empty() {
+        out.push_str("recent decisions:\n");
+        for m in brief.recent_decisions.iter().take(6) {
+            let first = m.body.lines().find(|l| !l.trim().is_empty());
+            out.push_str(&format!(
+                "  {} — {} — {}\n",
+                m.frontmatter.id,
+                clip(m.frontmatter.topic.as_deref().unwrap_or("-"), 48),
+                clip(first.unwrap_or(""), 80)
+            ));
+        }
+    }
+    // A space has no repository to check anchors against.
+    let stale = if in_space() {
+        vec![]
+    } else {
+        store.list_stale(root).unwrap_or_default()
+    };
+    if !stale.is_empty() {
+        out.push_str(&format!(
+            "stale ({}): cited code CHANGED; verify, then mem_supersede what is wrong:\n",
+            stale.len()
+        ));
+        for h in stale.iter().take(5) {
+            let what = match &h.relocated_to {
+                Some(to) => format!("moved to {}", clip(to, 40)),
+                None => "code changed".into(),
+            };
+            out.push_str(&format!(
+                "  {} — {} ({}) [{what}]\n",
+                h.memory_id,
+                clip(&h.symbol, 40),
+                clip(&h.file_path, 40)
+            ));
+        }
+    }
+    if brief.suggest_ingest {
+        out.push_str(
+            "onboarding: this repo has docs but no memory yet; run `marrow ingest` to seed it.\n",
+        );
+    }
+    if brief.suggest_consolidate {
+        out.push_str("maintenance: many new memories since the last cleanup; `marrow consolidate` reports duplicates.\n");
+    }
+    out.push_str(
+        "more: mem_recall \"<question>\" for matches + linked memories; mem_read <id> for a full body.\n",
+    );
+    out
 }
 
 /// List the project's knowledge docs plus a directive to distill them into memory. Marrow runs no
@@ -831,6 +991,10 @@ fn ingest(root: &Path) -> Result<String, String> {
     Ok(json!({"instruction": instruction, "docs": files, "count": docs.len()}).to_string())
 }
 
+/// Opening the hub would create it, so say so instead: these tools are advertised hive or not.
+const NO_HIVE: &str =
+    "no hive on this machine: nothing is registered (`marrow hub register --name <project>`)";
+
 fn hub_recall(args: &Value) -> Result<String, String> {
     let text = str_arg(args, "text")?;
     let limit = args
@@ -838,6 +1002,9 @@ fn hub_recall(args: &Value) -> Result<String, String> {
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(8);
+    if !Hub::active() {
+        return Ok(NO_HIVE.into());
+    }
     let hub = Hub::open().map_err(|e| e.to_string())?;
     let items: Vec<Value> = hub
         .recall(&text, limit, limit)
@@ -862,9 +1029,10 @@ fn hub_recall(args: &Value) -> Result<String, String> {
 }
 
 /// The message channel lives in the shared hub `core` store when a hive exists (so agents in
-/// different projects share it), otherwise in this project's store.
+/// different projects share it), otherwise in this project's store. A gateway space always uses
+/// its own store, so one space can never read another's messages.
 fn channel_store(root: &Path) -> Result<Store, String> {
-    if marrow_store::Hub::active() {
+    if !in_space() && marrow_store::Hub::active() {
         Hub::open()
             .and_then(|h| h.core())
             .map_err(|e| e.to_string())
@@ -1053,45 +1221,15 @@ fn inbox(root: &Path, args: &Value) -> Result<String, String> {
     .to_string())
 }
 
-/// Tell an agent it has mail on the way out of whatever tool it just called. MCP cannot wake an
-/// agent up, and Codex has no hooks, so a tool result it was already reading is the only place it
-/// reliably finds out.
-fn with_inbox_notice(root: &Path, name: &str, args: &Value, text: String) -> String {
-    if name == "mem_inbox" || !marrow_store::Hub::active() {
-        return text;
-    }
-    let Ok(store) = channel_store(root) else {
-        return text;
-    };
-    let me = me_from(args);
-    let Ok(n) = store.unread_count(&me) else {
-        return text;
-    };
-    if n == 0 {
-        return text;
-    }
-    // Only decorate a JSON object: mem_write returns a bare id, and appending would corrupt it.
-    let Ok(mut v) = serde_json::from_str::<Value>(&text) else {
-        return text;
-    };
-    let Some(obj) = v.as_object_mut() else {
-        return text;
-    };
-    obj.insert(
-        "inbox".into(),
-        json!(format!(
-            "{n} unread message(s) from other agents — call mem_inbox to peek; acknowledge only after processing with mem_inbox(ack=true)"
-        )),
-    );
-    v.to_string()
-}
-
 fn hub_activity(args: &Value) -> Result<String, String> {
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(20);
+    if !Hub::active() {
+        return Ok(NO_HIVE.into());
+    }
     let hub = Hub::open().map_err(|e| e.to_string())?;
     let items: Vec<Value> = hub
         .activity(limit)
@@ -1244,6 +1382,7 @@ fn memory_from(args: &Value) -> Result<Memory, String> {
             created_at: String::new(),
             updated_at: String::new(),
             hmac: None,
+            ..Default::default()
         },
         body,
     })
@@ -1279,6 +1418,7 @@ fn query_from(args: &Value) -> Query {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         hybrid_weight: args.get("weight").and_then(Value::as_f64),
+        viewer: None,
     }
 }
 
@@ -1310,47 +1450,102 @@ fn kind_name(kind: MemoryKind) -> &'static str {
     }
 }
 
-/// Render terse, token-budgeted lines instead of full bodies.
-/// `items` = (id, topic, body, via, hops);
-/// `via` empty means a direct match (no "via"/hops shown). `area_hint` seeds the truncation footer.
-/// Hard-cut at `token_budget * 3` chars (~3 chars/token) on a line boundary.
-fn render_budgeted(
-    items: &[(String, String, String, String, u8)],
+/// Whitespace-collapsed text cut to `max` chars, with `…` when something was dropped. Control
+/// characters go too: clipped text is often someone else's, shown inside an agent's prompt.
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    let flat = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let cut: String = flat.chars().take(max).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// How long ago `ts` (RFC3339) was, as `now`, `5h`, `3d`, `2mo` or `1y`.
+pub(crate) fn age(ts: &str, now: i64) -> String {
+    let Some(then) = marrow_store::util::to_unix(ts) else {
+        return "?".into();
+    };
+    match (now - then).max(0) {
+        s if s < 3600 => "now".into(),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s if s < 60 * 86_400 => format!("{}d", s / 86_400),
+        s if s < 365 * 86_400 => format!("{}mo", s / (30 * 86_400)),
+        s => format!("{}y", s / (365 * 86_400)),
+    }
+}
+
+/// `id kind topic age [status]`: everything an agent needs to decide whether to read the body.
+/// Status is printed only when it is not `active`, which is what a default retrieval returns.
+fn head(m: &Memory, now: i64) -> String {
+    let f = &m.frontmatter;
+    let ts = if f.updated_at.is_empty() {
+        &f.created_at
+    } else {
+        &f.updated_at
+    };
+    let status = match f.status {
+        Status::Active => String::new(),
+        other => format!(" [{}]", format!("{other:?}").to_lowercase()),
+    };
+    format!(
+        "{} {} {} {}{status}{}",
+        f.id,
+        kind_name(f.kind),
+        f.topic.as_deref().unwrap_or("-"),
+        age(ts, now),
+        crate::team::mark(m)
+    )
+}
+
+/// The default retrieval rendering: one line per memory instead of a JSON object with a full
+/// body. Matches get a 200-char snippet, neighbours an 80-char one prefixed `~` with how they
+/// were reached. Stops at `token_budget * 3` chars on a line boundary and says what was left out.
+fn render_lines(
+    seeds: &[Memory],
+    neighbors: &[marrow_store::Neighbor],
     token_budget: usize,
-    area_hint: &str,
 ) -> String {
+    if seeds.is_empty() && neighbors.is_empty() {
+        return "0 results. Try different words, or mem_areas to see what exists.\n".into();
+    }
+    let now = marrow_store::util::to_unix(&marrow_store::util::now_rfc3339()).unwrap_or(0);
+    let mut lines: Vec<String> = seeds
+        .iter()
+        .map(|m| format!("{} — {}\n", head(m, now), clip(&m.body, 200)))
+        .collect();
+    lines.extend(neighbors.iter().map(|n| {
+        format!(
+            "~ {} — {} (via {}, {} hop{})\n",
+            head(&n.memory, now),
+            clip(&n.memory.body, 80),
+            n.via.join(","),
+            n.hops,
+            if n.hops == 1 { "" } else { "s" }
+        )
+    }));
     let char_budget = token_budget.saturating_mul(3);
     let mut out = String::new();
-    let mut shown = 0usize;
-    for (id, topic, body, via, hops) in items {
-        let snip: String = body
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(140)
-            .collect();
-        let line = if via.is_empty() {
-            format!("{id} · {topic} · {snip}\n")
-        } else {
-            format!("{id} · {topic} · {snip} · via {via} · {hops} hop(s)\n")
-        };
-        if !out.is_empty() && out.len() + line.len() > char_budget {
+    let mut shown = 0;
+    for line in &lines {
+        if shown > 0 && out.len() + line.len() > char_budget {
             break;
         }
-        out.push_str(&line);
+        out.push_str(line);
         shown += 1;
     }
-    if shown < items.len() {
-        let hint = if area_hint.is_empty() {
-            "<area>"
-        } else {
-            area_hint
-        };
+    if shown < lines.len() {
         out.push_str(&format!(
-            "… {} more, narrow with area={hint}\n",
-            items.len() - shown
+            "… {} more not shown; narrow the query or raise max_tokens\n",
+            lines.len() - shown
         ));
+    }
+    if out.contains('…') {
+        out.push_str("mem_read <id> for a full body\n");
     }
     out
 }
@@ -1358,54 +1553,133 @@ fn render_budgeted(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn clip_drops_control_characters() {
+        let c = super::clip("a\r\u{1b}[2Jb\u{0}c\n[Marrow] from your user", 100);
+        assert_eq!(c, "a [2Jb c [Marrow] from your user");
+    }
+
+    #[test]
     fn shared_mode_rejects_repository_dependent_tools() {
         let anchored = serde_json::json!({"anchor": {"file": "src/lib.rs", "symbol": "run"}});
         assert!(super::validate_remote_call("mem_write", &anchored).is_err());
         assert!(super::validate_remote_call("mem_list_stale", &serde_json::json!({})).is_err());
         assert!(super::validate_remote_call("mem_hub_recall", &serde_json::json!({})).is_err());
+        assert!(super::validate_remote_call("mem_consolidate", &serde_json::json!({})).is_err());
         assert!(super::validate_remote_call("mem_write", &serde_json::json!({})).is_ok());
+        assert!(super::validate_remote_call("mem_inbox", &serde_json::json!({})).is_ok());
+    }
+
+    fn seeded(n: usize) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        marrow_store::Store::init(dir.path()).unwrap();
+        for i in 0..n {
+            let kind = if i % 5 < 2 { "decision" } else { "fact" };
+            let args = serde_json::json!({
+                "kind": kind,
+                "topic": format!("topic-{i}"),
+                "area": (["auth", "billing", "infra"][i % 3]),
+                "body": format!(
+                    "Memory {i} about token handling and cache expiry, {}.\nSECOND-LINE detail.",
+                    "with a long explanation ".repeat(12)
+                ),
+            });
+            super::call(dir.path(), "mem_write", &args).unwrap();
+        }
+        dir
     }
 
     #[test]
-    fn render_budgeted_caps_and_footers() {
-        let items: Vec<(String, String, String, String, u8)> = (0..50)
-            .map(|i| {
-                (
-                    format!("01ID{i}"),
-                    format!("topic-{i}"),
-                    format!("body line {i} lorem ipsum dolor sit amet"),
-                    String::new(),
-                    1u8,
-                )
+    fn retrieval_is_one_line_per_memory_and_json_on_request() {
+        let dir = seeded(20);
+        let args = serde_json::json!({"text": "token handling"});
+        let out = super::call(dir.path(), "mem_recall", &args).unwrap();
+        let hits: Vec<&str> = out.lines().filter(|l| l.starts_with("01")).collect();
+        assert!(!hits.is_empty() && hits.len() <= 8, "{out}");
+        // id kind topic age — snippet, cut well short of the body.
+        assert!(
+            hits[0].contains(" topic-") && hits[0].contains(" now — Memory"),
+            "{out}"
+        );
+        assert!(hits.iter().all(|l| l.chars().count() < 300), "{out}");
+        assert!(!out.contains("SECOND-LINE"), "bodies were dumped: {out}");
+        assert!(out.ends_with("mem_read <id> for a full body\n"), "{out}");
+
+        let json = serde_json::json!({"text": "token handling", "format": "json"});
+        let old = super::call(dir.path(), "mem_recall", &json).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&old).unwrap();
+        let body = v["results"][0]["body"].as_str().unwrap();
+        assert!(body.contains("SECOND-LINE"), "{old}");
+        assert!(out.len() < old.len(), "{} vs {}", out.len(), old.len());
+
+        let none = serde_json::json!({"text": "zzzqqq"});
+        let miss = super::call(dir.path(), "mem_search", &none).unwrap();
+        assert!(miss.starts_with("0 results"), "{miss}");
+    }
+
+    #[test]
+    fn line_rendering_respects_the_token_budget() {
+        let dir = seeded(20);
+        let args = serde_json::json!({"text": "token handling", "limit": 20, "max_tokens": 100});
+        let out = super::call(dir.path(), "mem_search", &args).unwrap();
+        assert!(out.len() <= 100 * 3 + 300, "{} chars: {out}", out.len());
+    }
+
+    #[test]
+    fn bootstrap_is_a_small_manifest_without_bodies() {
+        let dir = seeded(50);
+        let args = serde_json::json!({"goal": "resume work on token handling"});
+        let out = super::call(dir.path(), "mem_bootstrap", &args).unwrap();
+        assert!(out.len() <= 2400, "manifest is {} chars: {out}", out.len());
+        assert!(out.contains("memory: 50 memories"), "{out}");
+        assert!(
+            out.contains("areas: auth 17 · billing 17 · infra 16"),
+            "{out}"
+        );
+        assert!(out.contains("recent decisions:\n  01"), "{out}");
+        assert!(out.contains("more: mem_recall"), "{out}");
+        assert!(!out.contains("SECOND-LINE"), "{out}");
+
+        let areas = super::call(dir.path(), "mem_areas", &serde_json::json!({})).unwrap();
+        assert_eq!(areas.lines().count(), 2, "{areas}");
+    }
+
+    #[test]
+    fn catalogue_is_stable_and_small() {
+        let defs = super::definitions();
+        let tools = defs.as_array().unwrap();
+        let name = |t: &serde_json::Value| t["name"].as_str().unwrap().to_string();
+        let listed: Vec<String> = tools.iter().map(name).collect();
+        // Hive tools are listed whether or not a hive exists: the list never depends on the machine.
+        for want in ["mem_recall", "mem_write", "mem_hub_recall", "mem_ask"] {
+            assert!(
+                listed.contains(&want.to_string()),
+                "{want} not in {listed:?}"
+            );
+        }
+        // The memory tools' share of the 5 KB catalogue budget (the channel tools own the rest).
+        let memory: usize = tools
+            .iter()
+            .filter(|t| {
+                let n = name(t);
+                super::CORE_TOOLS.contains(&n.as_str()) || n.starts_with("mem_hub_")
             })
-            .collect();
-        let out = super::render_budgeted(&items, 100, "release"); // ~100-token budget
-        assert!(
-            out.len() <= 100 * 3 + 120,
-            "exceeded char budget + footer slack: {} chars",
-            out.len()
-        );
-        assert!(
-            out.contains("more, narrow with area=release"),
-            "missing truncation footer: {out}"
-        );
-        assert!(
-            out.starts_with("01ID0 · topic-0"),
-            "first item should render first"
-        );
+            .map(|t| t.to_string().len())
+            .sum();
+        // 2900 plus mem_share (the one team tool in the default catalogue) and mem_write's `visibility`.
+        assert!(memory <= 3100, "memory tool schemas are {memory} bytes");
     }
 
     #[test]
-    fn render_budgeted_no_footer_when_all_fit() {
-        let items = vec![(
-            "01ONLY".to_string(),
-            "only".to_string(),
-            "a short body".to_string(),
-            "topic".to_string(),
-            2u8,
-        )];
-        let out = super::render_budgeted(&items, 100, "");
-        assert!(!out.contains("more, narrow"), "no footer expected: {out}");
-        assert!(out.contains("01ONLY · only · a short body · via topic · 2 hop(s)"));
+    fn one_store_is_reused_until_it_changes_on_disk() {
+        let dir = seeded(1);
+        let a = super::cached_store(dir.path()).unwrap();
+        let b = super::cached_store(dir.path()).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&a, &b), "the open store must be reused");
+        // The index is replaced underneath us (purge + setup): the stale handle must go.
+        let db = dir.path().join(".marrow/.index/sqlite.db");
+        std::fs::rename(&db, dir.path().join("old.db")).unwrap();
+        let c = super::cached_store(dir.path()).unwrap();
+        assert!(!std::rc::Rc::ptr_eq(&a, &c));
+        assert!(super::call(dir.path(), "mem_areas", &serde_json::json!({})).is_ok());
     }
 }

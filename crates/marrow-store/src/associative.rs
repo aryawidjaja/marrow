@@ -96,7 +96,12 @@ impl Store {
         // that. The neighbourhood carries the same edges the full scan would for every node the
         // spread can actually reach, so the result matches a whole-store build without the whole-store
         // cost. See [`Store::bounded_corpus`].
-        let corpus = self.bounded_corpus(&seeds, text, crate::store::RECALL_CANDIDATES)?;
+        let corpus = self.bounded_corpus(
+            &seeds,
+            text,
+            &Store::search_scope(q),
+            crate::store::RECALL_CANDIDATES,
+        )?;
         let neighbors = self.spread_recall(
             &seeds,
             &seed_ids,
@@ -225,7 +230,13 @@ impl Store {
                 neighbors: vec![],
             });
         }
-        let rows = self.list()?;
+        let scope = Store::search_scope(q);
+        let now = crate::util::now_rfc3339();
+        let rows: Vec<IndexRow> = self
+            .list()?
+            .into_iter()
+            .filter(|r| crate::vecindex::VecMeta::of(r).matches(&scope, &now))
+            .collect();
         let vectors = self.vectors().unwrap_or_default().into_iter().collect();
         // Full corpus: local tag membership IS global membership, so no hub tags to suppress.
         let neighbors = self.spread_recall(
@@ -263,7 +274,7 @@ impl Store {
                 crate::store::BoundedStats::default(),
             ));
         }
-        let corpus = self.bounded_corpus(&seeds, text, candidates)?;
+        let corpus = self.bounded_corpus(&seeds, text, &Store::search_scope(q), candidates)?;
         let stats = corpus.stats.clone();
         let neighbors = self.spread_recall(
             &seeds,
@@ -330,6 +341,7 @@ mod tests {
                 created_at: String::new(),
                 updated_at: String::new(),
                 hmac: None,
+                ..Default::default()
             },
             body: body.into(),
         }

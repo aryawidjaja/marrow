@@ -32,6 +32,7 @@ fn mem(kind: MemoryKind, topic: &str, body: &str) -> Memory {
             created_at: String::new(),
             updated_at: String::new(),
             hmac: None,
+            ..Default::default()
         },
         body: body.into(),
     }

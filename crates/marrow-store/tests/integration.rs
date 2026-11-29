@@ -36,6 +36,7 @@ fn mem(kind: MemoryKind, topic: &str, body: &str) -> Memory {
             created_at: String::new(),
             updated_at: String::new(),
             hmac: None,
+            ..Default::default()
         },
         body: body.into(),
     }
@@ -907,4 +908,318 @@ fn recall_treats_topic_and_tag_as_hints_not_filters() {
         ..Query::for_project("demo")
     };
     assert_eq!(store.query(&exact_hit).unwrap().len(), 1);
+}
+
+// ---- v2 engine behaviour -------------------------------------------------------------------
+
+fn demo_query() -> Query {
+    Query::for_project("demo")
+}
+
+#[test]
+fn search_limit_is_applied_after_ranking() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::init(dir.path()).unwrap();
+    for i in 0..30 {
+        let body = format!("rollout checklist item {i} rollout rollout rollout");
+        store
+            .write(&mut mem(MemoryKind::Fact, &format!("misc {i}"), &body))
+            .unwrap();
+    }
+    let topic = store
+        .write(&mut mem(
+            MemoryKind::Fact,
+            "rollout",
+            "short note on the rollout",
+        ))
+        .unwrap();
+    let all = store.search("rollout", &demo_query()).unwrap();
+    let top5 = store
+        .search(
+            "rollout",
+            &Query {
+                limit: Some(5),
+                ..demo_query()
+            },
+        )
+        .unwrap();
+    assert_eq!(top5.len(), 5);
+    // A topic match the bm25 order put last still leads, and a smaller limit is a prefix.
+    assert_eq!(top5[0].frontmatter.id, topic);
+    let ids = |v: &[Memory]| {
+        v.iter()
+            .map(|m| m.frontmatter.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&top5), ids(&all)[..5].to_vec());
+}
+
+#[test]
+fn default_search_hides_superseded_and_past_validity() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::init(dir.path()).unwrap();
+    let old = store
+        .write(&mut mem(
+            MemoryKind::Decision,
+            "token ttl",
+            "Tokens live 60 minutes.",
+        ))
+        .unwrap();
+    let new = store
+        .supersede(
+            &old,
+            &mut mem(MemoryKind::Decision, "token ttl", "Tokens live 15 minutes."),
+        )
+        .unwrap();
+    let mut gone = mem(
+        MemoryKind::Fact,
+        "token cache",
+        "Tokens are cached in memcached.",
+    );
+    gone.frontmatter.valid_to = Some("2001-01-01T00:00:00Z".into());
+    store.write(&mut gone).unwrap();
+
+    // No status in the query: still only the current version answers.
+    let hits = store.search("tokens", &demo_query()).unwrap();
+    let ids: Vec<_> = hits.iter().map(|m| m.frontmatter.id.as_str()).collect();
+    assert_eq!(ids, vec![new.as_str()]);
+
+    // The old version carries a forward pointer and the history is still queryable on request.
+    let old_mem = store.read(&old).unwrap().unwrap();
+    assert_eq!(
+        old_mem.frontmatter.superseded_by.as_deref(),
+        Some(new.as_str())
+    );
+    let history = Query {
+        status: Some(Status::Superseded),
+        ..demo_query()
+    };
+    assert_eq!(store.search("tokens", &history).unwrap().len(), 1);
+}
+
+#[test]
+fn recall_neighbours_never_cross_project_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::init(dir.path()).unwrap();
+    let seed = store
+        .write(&mut mem(
+            MemoryKind::Fact,
+            "deploy",
+            "deploy runs on fridays",
+        ))
+        .unwrap();
+    let mut foreign = mem(MemoryKind::Fact, "deploy", "");
+    foreign.frontmatter.scope.project_id = "other".into();
+    foreign.body = format!("other team deploys hourly, see [[{seed}]]");
+    store.write(&mut foreign).unwrap();
+    let sibling = store
+        .write(&mut mem(
+            MemoryKind::Fact,
+            "deploy",
+            "rollback takes five minutes",
+        ))
+        .unwrap();
+
+    let r = store
+        .recall_connected(
+            "fridays",
+            &Query {
+                limit: Some(1),
+                ..demo_query()
+            },
+            "t",
+            5,
+        )
+        .unwrap();
+    assert_eq!(r.seeds[0].frontmatter.id, seed);
+    assert!(r
+        .neighbors
+        .iter()
+        .all(|n| n.memory.frontmatter.scope.project_id == "demo"));
+    assert!(r
+        .neighbors
+        .iter()
+        .any(|n| n.memory.frontmatter.id == sibling));
+}
+
+#[test]
+fn questions_and_aliases_are_searchable_but_bodies_stay_verbatim() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::init(dir.path()).unwrap();
+    let mut m = mem(
+        MemoryKind::Fact,
+        "session store",
+        "Redis keyed by token hash.",
+    );
+    m.frontmatter.aliases = vec!["authn".into()];
+    m.frontmatter.questions = vec!["where do logins persist?".into()];
+    let id = store.write(&mut m).unwrap();
+    for q in ["authn", "logins persist"] {
+        let hits = store.search(q, &demo_query()).unwrap();
+        assert_eq!(
+            hits.first().map(|h| h.frontmatter.id.as_str()),
+            Some(id.as_str()),
+            "{q}"
+        );
+        assert_eq!(hits[0].body, "Redis keyed by token hash.\n");
+    }
+}
+
+#[test]
+fn active_decision_topics_are_unique_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::init(dir.path()).unwrap();
+    store
+        .write(&mut mem(MemoryKind::Decision, "Auth", "Use JWT."))
+        .unwrap();
+    let err = store
+        .write(&mut mem(MemoryKind::Decision, "auth", "Use opaque tokens."))
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err}");
+}
+
+/// An embedder that always fails: a write must still succeed, and say what it is missing.
+struct BrokenEmbedder;
+impl marrow_store::Embedder for BrokenEmbedder {
+    fn dim(&self) -> usize {
+        3
+    }
+    fn embed(&self, _: &[String]) -> Result<Vec<Vec<f32>>, marrow_store::EmbedError> {
+        Err(marrow_store::EmbedError::Backend("model offline".into()))
+    }
+}
+
+#[test]
+fn embed_failures_are_recorded_and_repaired_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::init(dir.path()).unwrap();
+    store.set_embedder(Box::new(BrokenEmbedder));
+    store
+        .write(&mut mem(
+            MemoryKind::Fact,
+            "zone",
+            "the RED zone is off limits",
+        ))
+        .unwrap();
+    assert_eq!(store.needs_embedding_count().unwrap(), 1);
+    assert!(store.embedder_error().unwrap().contains("model offline"));
+
+    store.set_embedder(Box::new(StubEmbedder));
+    assert_eq!(store.embed_pending().unwrap(), 1);
+    assert_eq!(store.needs_embedding_count().unwrap(), 0);
+    let sem = Query {
+        hybrid_weight: Some(1.0),
+        ..demo_query()
+    };
+    assert_eq!(store.search("crimson", &sem).unwrap().len(), 1);
+    // Nothing left to do: unchanged memories are not re-embedded.
+    assert_eq!(store.embed_pending().unwrap(), 0);
+}
+
+#[test]
+fn opening_a_store_does_not_build_the_embedder() {
+    let dir = tempfile::tempdir().unwrap();
+    Store::init(dir.path()).unwrap();
+    let toml = dir.path().join(".marrow/.marrow.toml");
+    let cfg = fs::read_to_string(&toml)
+        .unwrap()
+        .replace("provider = \"none\"", "provider = \"hash\"");
+    fs::write(&toml, cfg).unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    // Reported as available without loading anything; a store with no vectors never needs it.
+    assert!(store.semantic_active());
+    store.list().unwrap();
+    let q = Query {
+        hybrid_weight: Some(0.5),
+        ..demo_query()
+    };
+    store.search("anything", &q).unwrap();
+    assert!(store.embedder_error().is_none());
+}
+
+#[test]
+fn claims_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::init(dir.path()).unwrap();
+    let scope = marrow_store::ClaimScope {
+        files: vec!["src/a.rs".into()],
+        project_id: "demo".into(),
+        ..Default::default()
+    };
+    let c = store.claim("s1", "a", scope, "edit a", 600).unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.active_claims().unwrap()[0].id, c.id);
+    store.release(&c.id, "a").unwrap();
+    assert!(store.active_claims().unwrap().is_empty());
+}
+
+#[test]
+fn new_fields_are_covered_by_the_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    Store::init(dir.path()).unwrap();
+    let toml = dir.path().join(".marrow/.marrow.toml");
+    let cfg = fs::read_to_string(&toml)
+        .unwrap()
+        .replace("sign = false", "sign = true");
+    fs::write(&toml, cfg).unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    store.set_key(b"k".to_vec());
+    let mut m = mem(MemoryKind::Fact, "x", "body");
+    m.frontmatter.aliases = vec!["alpha".into()];
+    let id = store.write(&mut m).unwrap();
+    let mut got = store.read(&id).unwrap().unwrap();
+    assert_eq!(store.verify(&got), Some(true));
+    got.frontmatter.aliases = vec!["beta".into()];
+    assert_eq!(store.verify(&got), Some(false));
+}
+
+/// A long-lived handle (one per MCP process) must see what another process committed: the vector
+/// index revalidates via `PRAGMA data_version` and reloads only when it changed.
+#[test]
+fn a_cached_handle_sees_writes_from_another_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Store::init(dir.path()).unwrap();
+    a.set_embedder(Box::new(StubEmbedder));
+    let mut b = Store::open(dir.path()).unwrap();
+    b.set_embedder(Box::new(StubEmbedder));
+    let sem = Query {
+        hybrid_weight: Some(1.0),
+        ..demo_query()
+    };
+    // A loads its (empty-ish) vector index first.
+    a.write(&mut mem(MemoryKind::Fact, "fields", "GREEN pastures"))
+        .unwrap();
+    assert!(a.search("crimson", &sem).unwrap().is_empty());
+
+    let id = b
+        .write(&mut mem(
+            MemoryKind::Fact,
+            "alerts",
+            "RED alert when the disk fills",
+        ))
+        .unwrap();
+    let hits = a.search("crimson", &sem).unwrap();
+    assert_eq!(
+        hits.first().map(|m| m.frontmatter.id.clone()),
+        Some(id.clone())
+    );
+    assert_eq!(
+        a.search("disk", &demo_query()).unwrap()[0].frontmatter.id,
+        id
+    );
+
+    // A supersede through B retires the old vector from A's view too.
+    let new = b
+        .supersede(
+            &id,
+            &mut mem(MemoryKind::Fact, "alerts", "GREEN means healthy"),
+        )
+        .unwrap();
+    assert!(a
+        .search("crimson", &sem)
+        .unwrap()
+        .iter()
+        .all(|m| m.frontmatter.id != id));
+    assert_eq!(a.read(&new).unwrap().unwrap().body, "GREEN means healthy\n");
 }

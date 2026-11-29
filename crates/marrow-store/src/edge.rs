@@ -371,6 +371,7 @@ mod tests {
             path: String::new(),
             body: body.into(),
             doc: String::new(),
+            ..IndexRow::default()
         }
     }
 

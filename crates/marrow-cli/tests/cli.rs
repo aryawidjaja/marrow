@@ -3,8 +3,54 @@
 use clap::Parser;
 use marrow_cli::{run, Cli};
 
+/// Every test runs in-process, so env vars are shared by the whole binary: set them ONCE (a per-test
+/// `set_var` races other tests and swaps the device identity under them). One temp MARROW_HOME
+/// keeps tests off the real `~/.marrow`; a bogus MARROWD_BIN means no test ever spawns a daemon.
+fn test_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let sandbox = std::env::temp_dir().join(format!("marrow-cli-tests-{}", std::process::id()));
+        std::env::set_var("MARROW_HOME", sandbox.join("marrow-home"));
+        std::env::set_var("MARROWD_BIN", "/nonexistent/marrowd");
+        // `setup`/`uninstall` shell out to `claude mcp …` and read user-level config. Any test may
+        // run them, in any order, so the sandbox must be in place before the FIRST command: user
+        // config dirs in the sandbox, and stub `claude`/`codex` first on PATH that only log.
+        std::env::set_var("CLAUDE_CONFIG_DIR", sandbox.join("user-claude"));
+        std::env::set_var("CODEX_HOME", sandbox.join("user-codex"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = sandbox.join("stub-bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            for name in ["claude", "codex"] {
+                let stub = bin.join(name);
+                let script = format!(
+                    "#!/bin/sh\necho \"{name} $*\" >> '{}'\n",
+                    bin.join("calls.log").display()
+                );
+                std::fs::write(&stub, script).unwrap();
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut dirs = vec![bin];
+            dirs.extend(std::env::split_paths(&path));
+            std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+        }
+    });
+}
+
+/// Calls the stub `claude`/`codex` CLIs received (see [`test_env`]).
+#[cfg(unix)]
+fn stub_calls() -> String {
+    let log = std::path::PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap())
+        .with_file_name("stub-bin")
+        .join("calls.log");
+    std::fs::read_to_string(log).unwrap_or_default()
+}
+
 /// Run `marrow <args...>` rooted at `root`; return captured stdout (panics on error).
 fn ok(root: &std::path::Path, args: &[&str]) -> String {
+    test_env();
     let mut full = vec!["marrow", "--root", root.to_str().unwrap()];
     full.extend_from_slice(args);
     let cli = Cli::parse_from(full);
@@ -15,6 +61,7 @@ fn ok(root: &std::path::Path, args: &[&str]) -> String {
 
 /// Like `ok`, but expects the command to return an error.
 fn err(root: &std::path::Path, args: &[&str]) -> String {
+    test_env();
     let mut full = vec!["marrow", "--root", root.to_str().unwrap()];
     full.extend_from_slice(args);
     let cli = Cli::parse_from(full);
@@ -314,17 +361,28 @@ fn claim_release_and_bootstrap_flow() {
     let after = ok(root, &["claims"]);
     assert!(after.contains("0 active claim(s)"));
 
-    // Bootstrap announces a session and prints the (now empty) claim list.
+    // Bootstrap announces a session; released claims cost the briefing nothing.
     let brief = ok(root, &["bootstrap", "set up auth", "--project", "demo"]);
     assert!(brief.contains("goal: set up auth"));
-    assert!(brief.contains("active claims (0)"));
+    assert!(!brief.contains("claims ("), "{brief}");
+    assert!(brief.contains("more: mem_recall"), "{brief}");
 }
 
 #[test]
 fn setup_scaffolds_hooks_settings_and_guidance() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    ok(root, &["setup"]); // claude CLI may be absent here; setup still scaffolds files
+    // `test_env` (run by `ok`) sandboxes user config and puts stub CLIs first on PATH.
+    ok(root, &["setup"]);
+    #[cfg(unix)]
+    {
+        let calls = stub_calls();
+        assert!(calls.contains("claude mcp add marrow -s user"), "{calls}");
+        // Codex is present (the stub), so it is wired inside the project and nowhere else.
+        let hooks = std::fs::read_to_string(root.join(".codex/hooks.json")).unwrap();
+        assert!(hooks.contains("session register"), "{hooks}");
+        assert!(!root.join("user-codex").exists());
+    }
 
     assert!(root.join(".claude/hooks/marrow-bootstrap.sh").exists());
     assert!(root.join(".claude/hooks/marrow-guard.sh").exists());
@@ -336,6 +394,15 @@ fn setup_scaffolds_hooks_settings_and_guidance() {
         claude_md.contains("marrow:begin"),
         "guidance block added to CLAUDE.md"
     );
+
+    // Uninstall shells out to `claude mcp remove` too: only with the stub in front of it.
+    #[cfg(unix)]
+    {
+        let gone = ok(root, &["uninstall"]);
+        assert!(gone.contains("codex hooks -> removed"), "{gone}");
+        assert!(!root.join(".codex/hooks.json").exists());
+        assert!(!root.join(".claude/hooks/marrow-guard.sh").exists());
+    }
 }
 
 #[test]
@@ -492,6 +559,8 @@ fn release_by_session_frees_all_that_sessions_claims() {
 fn watch_shows_other_sessions_then_advances_watermark() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    // Mail comes from marrowd; `test_env` points it at a temp home with no daemon binary.
+    assert!(ok(root, &["daemon", "status"]).contains("not running"));
     ok(root, &["init"]);
     ok(
         root,
@@ -552,4 +621,190 @@ fn bootstrap_nudges_ingest_when_empty_with_docs() {
     let brief = ok(root, &["bootstrap", "resume", "--project", "demo"]);
     assert!(brief.contains("onboarding"));
     assert!(brief.contains("marrow ingest"));
+}
+
+#[test]
+fn share_queue_approve_reject_grant_revoke_and_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let clean = ok(
+        root,
+        &["add", "--kind", "fact", "--topic", "ci", "CI runs on push."],
+    )
+    .trim()
+    .to_string();
+    let secret = ok(
+        root,
+        &[
+            "add",
+            "--kind",
+            "fact",
+            "--topic",
+            "db",
+            "DB_PASSWORD=correcthorse99",
+        ],
+    )
+    .trim()
+    .to_string();
+    assert!(ok(root, &["share", "queue"]).contains("nothing waiting"));
+
+    let store = marrow_store::Store::open(root).unwrap();
+    store
+        .nominate(&clean, "everyone needs it", "claude")
+        .unwrap();
+    store.nominate(&secret, "", "claude").unwrap();
+    let queue = ok(root, &["share", "queue"]);
+    assert!(
+        queue.contains(&clean) && queue.contains("everyone needs it"),
+        "{queue}"
+    );
+    assert!(
+        queue.contains("BLOCKED") && queue.contains("env_secret"),
+        "{queue}"
+    );
+
+    assert!(err(root, &["share", "approve", &secret]).contains("env_secret"));
+    assert!(ok(root, &["share", "reject", &secret]).contains("stays private"));
+    assert!(ok(root, &["share", "approve", &clean]).contains("visible to the team"));
+    assert!(ok(root, &["share", "queue"]).contains("nothing waiting"));
+
+    // A teammate (e.g. through the server) reads as their own viewer.
+    store.set_viewer(Some(marrow_store::Viewer::member("bob")), "mem_read");
+    assert!(store.read(&secret).unwrap().is_none());
+    assert!(store.read(&clean).unwrap().is_some());
+    assert!(ok(root, &["grant", "bob", "--id", &secret, "--expires", "30d"]).contains("until"));
+    assert!(store.read(&secret).unwrap().is_some());
+    assert!(ok(root, &["revoke", "bob", "--id", &secret]).contains("revoked"));
+    assert!(store.read(&secret).unwrap().is_none());
+    assert!(ok(root, &["grant", "bob", "--topic", "DB"]).contains("granted"));
+    assert!(store.read(&secret).unwrap().is_some());
+    assert!(ok(root, &["revoke", "bob", "--topic", "db"]).contains("revoked"));
+    assert!(store.read(&secret).unwrap().is_none());
+
+    let audit = ok(root, &["audit", "reads"]);
+    assert!(
+        audit.contains("bob read") && audit.contains(&clean),
+        "{audit}"
+    );
+    assert!(err(root, &["share"]).contains("--gateway"));
+}
+
+#[test]
+fn without_a_terminal_the_cli_is_not_a_human() {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        return; // run interactively: a person is at the terminal
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let e = err(dir.path(), &["daemon", "resume", "r_x"]);
+    assert!(e.contains("terminal"), "{e}");
+}
+
+#[test]
+fn handover_brief_is_cited_deterministic_and_filtered_for_its_recipient() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let add = |topic: &str, body: &str| {
+        ok(root, &["add", "--kind", "decision", "--topic", topic, body])
+            .trim()
+            .to_string()
+    };
+    let shared = add(
+        "storage",
+        "SQLite is the source of truth; markdown is the export.",
+    );
+    let private = add("payroll", "QUOKKA payroll host rotation stays with me.");
+    ok(root, &["share", "approve", &shared]);
+
+    let mine = ok(root, &["handover"]);
+    assert_eq!(mine, ok(root, &["handover"]), "deterministic");
+    assert!(mine.contains("## Recent decisions") && mine.contains(&private));
+    for line in mine.lines().filter(|l| l.starts_with("- ")) {
+        assert!(
+            line.contains('[') || line == "- none" || line.starts_with("- marrowd"),
+            "uncited: {line}"
+        );
+    }
+
+    let bobs = ok(root, &["handover", "--to", "bob"]);
+    assert!(
+        bobs.contains(&shared) && bobs.contains("for: bob"),
+        "{bobs}"
+    );
+    assert!(
+        !bobs.contains(&private) && !bobs.contains("QUOKKA"),
+        "{bobs}"
+    );
+
+    let file = root.join("brief.md");
+    let said = ok(
+        root,
+        &["handover", "--to", "bob", "--out", file.to_str().unwrap()],
+    );
+    assert!(said.contains("wrote the handover brief"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), bobs);
+    assert!(err(root, &["handover", "--since", "soon"]).contains("--since"));
+}
+
+#[test]
+fn departure_policy_is_visible_and_dry_run_until_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let shown = ok(root, &["policy", "show"]);
+    assert!(
+        shown.contains("team_memories = \"keep\"")
+            && shown.contains("private_memories = \"stay-private\"")
+            && shown.contains("EU workplaces"),
+        "{shown}"
+    );
+
+    let add = |topic: &str, body: &str| {
+        ok(root, &["add", "--kind", "fact", "--topic", topic, body])
+            .trim()
+            .to_string()
+    };
+    let team = add("ci", "CI runs on every push.");
+    let private = add("notes", "my own notes");
+    ok(root, &["share", "approve", &team]);
+    let owner_line = |id: &str| {
+        ok(root, &["read", id])
+            .lines()
+            .find(|l| l.starts_with("owner:"))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let leaver = owner_line(&team)
+        .trim_start_matches("owner:")
+        .trim()
+        .to_string();
+    assert!(leaver.starts_with("ed25519:"), "{leaver}");
+
+    std::fs::write(
+        root.join(".marrow/policy.toml"),
+        "[departure]\nteam_memories = \"transfer:bob\"\nprivate_memories = \"expire:30\"\n",
+    )
+    .unwrap();
+    assert!(ok(root, &["policy", "show"]).contains("transfer:bob"));
+
+    let dry = ok(root, &["departure", &leaver]);
+    assert!(dry.contains("dry run") && dry.contains(&team), "{dry}");
+    assert_eq!(
+        owner_line(&team),
+        format!("owner: {leaver}"),
+        "dry run changes nothing"
+    );
+
+    let done = ok(root, &["departure", &leaver, "--apply"]);
+    assert!(done.contains("applied"), "{done}");
+    assert_eq!(owner_line(&team), "owner: bob");
+    let kept = ok(root, &["read", &private]);
+    assert!(
+        kept.contains("visibility: private") && kept.contains(&format!("owner: {leaver}")),
+        "{kept}"
+    );
+    assert!(kept.contains("expires_at:"), "{kept}");
+    assert!(ok(root, &["history"]).contains("transfer"));
 }

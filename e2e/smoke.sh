@@ -4,12 +4,50 @@
 # (CLI + MCP server) against a sample project, asserting on every step.
 #
 # Usage: e2e/smoke.sh
+#   MARROW_SMOKE_BIN=<dir>  use already-built binaries (marrow, marrow-mcp, marrowd) from <dir>
+#
+# The whole run is sandboxed: HOME and every agent config dir point into a temp dir, and stub
+# `claude` / `codex` CLIs sit first on PATH, so `marrow setup` exercises its registration path
+# without ever being able to reach your real Claude Code or Codex configuration.
 
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+marrow=""
+sleepers=""
+daemon_home=""
+cleanup() {
+  [ -n "$marrow" ] && "$marrow" daemon stop >/dev/null 2>&1
+  [ -n "$sleepers" ] && kill $sleepers 2>/dev/null
+  rm -rf "$work" "$daemon_home" # never $MARROW_HOME: before the sandbox is up that is the caller's
+  return 0
+}
+trap cleanup EXIT
+
+# --- Sandbox. Nothing below this block may see the real home. ---------------------------------
+# cargo and rustup live under the real home; pin them before HOME moves.
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export HOME="$work/home"
+export CLAUDE_CONFIG_DIR="$HOME/.claude" CODEX_HOME="$HOME/.codex"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+export XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache"
+# The messaging daemon gets a private, short home (unix socket paths are length-limited).
+daemon_home="$(mktemp -d /tmp/marrow-smoke.XXXXXX)"
+export MARROW_HOME="$daemon_home"
+mkdir -p "$HOME" "$work/bin"
+stub_log="$work/stub-calls.log"
+: > "$stub_log"
+for cli in claude codex; do
+  printf '#!/bin/sh\necho "%s $*" >> "%s"\n' "$cli" "$stub_log" > "$work/bin/$cli"
+  chmod +x "$work/bin/$cli"
+done
+export PATH="$work/bin:$PATH"
+if [ "$(command -v claude)" != "$work/bin/claude" ] || [ "$(command -v codex)" != "$work/bin/codex" ]; then
+  echo "FAIL sandbox: the stub claude/codex are not first on PATH; refusing to run" >&2
+  exit 1
+fi
+unset CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN MARROW_TOKEN MARROW_AGENT_PID
 
 pass=0
 check() { # check "<description>" "<haystack>" "<needle>"
@@ -31,10 +69,21 @@ absent() { # absent "<description>" "<haystack>" "<needle>"
   pass=$((pass + 1))
 }
 
-echo "==> Building release binaries"
-cargo build --release --quiet --manifest-path "$repo_root/Cargo.toml"
-marrow="$repo_root/target/release/marrow"
-marrow_mcp="$repo_root/target/release/marrow-mcp"
+if [ -n "${MARROW_SMOKE_BIN:-}" ]; then
+  bin="$MARROW_SMOKE_BIN"
+else
+  echo "==> Building release binaries"
+  cargo build --release --quiet --manifest-path "$repo_root/Cargo.toml"
+  bin="${CARGO_TARGET_DIR:-$repo_root/target}/release"
+fi
+for b in marrow marrow-mcp marrowd; do
+  [ -x "$bin/$b" ] || { echo "FAIL missing binary: $bin/$b" >&2; exit 1; }
+done
+marrow="$bin/marrow"
+marrow_mcp="$bin/marrow-mcp"
+
+# The daemon logs wakes instead of contacting any vendor.
+export MARROWD_WAKE_LOG="$MARROW_HOME/wakes.jsonl" MARROWD_BIN="$bin/marrowd"
 
 echo "==> Creating a sample project"
 proj="$work/project"
@@ -106,95 +155,147 @@ check "MCP advertises the lean core catalog" "$session" '"name":"mem_bootstrap"'
 check "MCP search returns the stored memory" "$session" "stored as markdown"
 check "MCP also ignores superseded stale anchors" "$session" '{\"count\":0'
 
-echo "==> Agent channel: canonical rooms, safe inbox, group replies"
+echo "==> Agent channel: marrowd sessions, push receipts, safe inbox, group replies"
 channel_proj="$work/channel-project"
-channel_home="$work/channel-home"
-mkdir -p "$channel_proj" "$channel_home"
+mkdir -p "$channel_proj"
 "$marrow" --root "$channel_proj" init > /dev/null
-channel_smoke="$(python3 - "$marrow_mcp" "$channel_proj" "$channel_home" <<'EOF'
+channel_smoke="$(python3 - "$marrow_mcp" "$channel_proj" <<'EOF'
 import json
 import os
+import re
 import subprocess
 import sys
 
-mcp, root, isolated_home = sys.argv[1:]
-env = dict(os.environ, HOME=isolated_home)
+mcp, root = sys.argv[1:]
+sleepers = {n: subprocess.Popen(["sleep", "120"]) for n in ("alice", "bob", "carol")}
+socks = {"alice": "/tmp/marrow-smoke-alice.sock", "bob": "/tmp/marrow-smoke-bob.sock", "carol": None}
 
-def request(name, arguments, allow_error=False):
+def request(who, name, arguments, allow_error=False):
+    env = dict(os.environ, MARROW_AGENT_PID=str(sleepers[who].pid))
+    env.pop("CLAUDE_CODE_MESSAGING_SOCKET", None)
+    if socks[who]:
+        env["CLAUDE_CODE_MESSAGING_SOCKET"] = socks[who]
     wire = "\n".join([
-        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
-        json.dumps({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
-        }),
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"clientInfo": {"name": "claude-code"}}}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}}),
         "",
     ])
-    result = subprocess.run(
-        [mcp, "--root", root],
-        input=wire,
-        text=True,
-        capture_output=True,
-        env=env,
-        check=True,
-    )
+    result = subprocess.run([mcp, "--root", root], input=wire, text=True,
+                            capture_output=True, env=env, check=True)
     responses = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     response = next(item for item in responses if item.get("id") == 2)["result"]
-    if response.get("isError"):
-        if allow_error:
-            return response
+    if response.get("isError") and not allow_error:
         raise AssertionError(response)
-    return json.loads(response["content"][0]["text"])
+    return response if allow_error else response["content"][0]["text"]
 
-opened = request("mem_ask", {
-    "by": "alice", "to": "bob", "topic": "release-review", "body": "first question",
-})
-thread = opened["thread"]
-reused = request("mem_ask", {
-    "by": "alice", "to": "bob", "topic": "release-review", "body": "second question",
-})
-assert reused["thread"] == thread and reused["reused_room"] is True
+label = {}
+for who in ("alice", "bob", "carol"):
+    me = [l for l in request(who, "mem_who", {}).splitlines() if ", you)" in l]
+    label[who] = me[0].split()[0]
+assert len(set(label.values())) == 3, label
+assert "next turn, you" in request("carol", "mem_who", {})
 
-separate = request("mem_ask", {
-    "by": "alice", "to": "bob", "topic": "release-review",
-    "body": "explicitly separate", "new_thread": True,
-})
-assert separate["thread"] != thread
+opened = request("alice", "mem_ask", {"to": [label["bob"]], "topic": "release-review", "body": "first question"})
+assert f"{label['bob']} pushing" in opened, opened
+room = re.search(r" in (r_\w+):", opened).group(1)
+reused = request("alice", "mem_ask", {"to": [label["bob"]], "topic": "release-review", "body": "second question"})
+assert f" in {room}:" in reused, reused
 
-request("mem_ask", {
-    "by": "carol", "to": "alice", "thread": thread, "body": "joining the review",
-})
+peek_one = request("bob", "mem_inbox", {})
+assert peek_one == request("bob", "mem_inbox", {}), "peeking must not consume"
+assert peek_one.startswith("2 unread"), peek_one
+assert "acked through" in request("bob", "mem_inbox", {"ack": True})
+assert request("bob", "mem_inbox", {}).startswith("no unread")
 
-peek_one = request("mem_inbox", {"me": "bob"})
-peek_two = request("mem_inbox", {"me": "bob"})
-assert [m["id"] for m in peek_one["messages"]] == [m["id"] for m in peek_two["messages"]]
-assert peek_one["acknowledged"] is False
+joined = request("carol", "mem_ask", {"room": room, "body": "joining the review"})
+assert f"{label['alice']} pushing" in joined and f"{label['bob']} pushing" in joined, joined
+reply = request("bob", "mem_reply", {"room": room, "body": "reply to the whole room"})
+assert f"{label['carol']} recorded (no push path)" in reply, reply
+ack = request("alice", "mem_reply", {"room": room, "body": "thanks!"})
+assert "pushing" not in ack and "acknowledgement" in ack, ack
 
-acked = request("mem_inbox", {"me": "bob", "ack": True})
-assert acked["count"] == peek_one["count"] and acked["acknowledged"] is True
-assert request("mem_inbox", {"me": "bob"})["count"] == 0
+history = request("carol", "mem_inbox", {"room": room})
+bodies = [l.split(": ", 1)[1] for l in history.splitlines()[1:]]
+assert bodies == ["first question", "second question", "joining the review",
+                  "reply to the whole room", "thanks!"], bodies
 
-request("mem_reply", {"by": "bob", "thread": thread, "body": "reply to the whole room"})
-carol = request("mem_inbox", {"me": "carol"})
-assert any(message["body"] == "reply to the whole room" for message in carol["messages"])
-
-history = request("mem_inbox", {"me": "carol", "thread": thread})
-assert history["count"] == 4
-assert [message["body"] for message in history["messages"]] == [
-    "first question", "second question", "joining the review", "reply to the whole room",
-]
-
-missing = request(
-    "mem_reply",
-    {"by": "alice", "thread": "01DOESNOTEXIST", "body": "must not disappear"},
-    allow_error=True,
-)
+missing = request("alice", "mem_reply", {"room": "r_DOESNOTEXIST", "body": "must not disappear"}, allow_error=True)
 assert missing["isError"] is True
-print("canonical room + safe peek/ack + group delivery + history + rejection all passed")
+for s in sleepers.values():
+    s.kill()
+print("sessions + push receipts + safe peek/ack + group replies + ack loop + history + rejection all passed")
 EOF
 )"
-check "channel behavior survives a real isolated MCP session" "$channel_smoke" "all passed"
+check "channel behavior survives real isolated MCP sessions" "$channel_smoke" "all passed"
+check "the daemon pushed wakes (wake log, no vendor contacted)" "$(cat "$MARROWD_WAKE_LOG")" "first question"
+
+echo "==> Messaging CLI: register, send, deliver, inbox, and an ack ping-pong that ends"
+msg_proj="$work/msg-project"
+mkdir -p "$msg_proj"
+g() { "$marrow" --root "$msg_proj" "$@"; }
+g init > /dev/null
+sleep 300 & pid_a=$!
+sleep 300 & pid_b=$!
+sleepers="$pid_a $pid_b"
+sock_a="/tmp/marrow-smoke-cli-a.sock" # never connected: the wake log stands in for the vendor
+# Session A has a native wake path (a Claude Code messaging socket); B is hook-only.
+reg_a="$(MARROW_AGENT_PID=$pid_a CLAUDE_CODE_MESSAGING_SOCKET=$sock_a g session register --external-id smoke-a)"
+reg_b="$(MARROW_AGENT_PID=$pid_b g session register --external-id smoke-b)"
+label_a="${reg_a%% *}"
+label_b="${reg_b%% *}"
+check "session A registered" "$reg_a" " s_"
+check "session B registered" "$reg_b" " s_"
+check "the daemon is up on the sandbox home" "$(g daemon status)" "running"
+who="$(g who)"
+check "who lists session A" "$who" "$label_a"
+check "who lists session B" "$who" "$label_b"
+
+wakes() { [ -f "$MARROWD_WAKE_LOG" ] && grep -c "$1" "$MARROWD_WAKE_LOG" || true; }
+wait_wake() { # the wake pool is asynchronous: poll up to ~5 s
+  for _ in $(seq 1 50); do
+    [ "$(wakes "$1")" -ge 1 ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+sent="$(g send --to all --topic smoke-cli 'Which of you owns the parser?')"
+check "send pushes to the session with a wake path" "$sent" "$label_a pushing"
+check "send records for the hook-only session" "$sent" "$label_b recorded"
+room="$(printf '%s' "$sent" | sed -n 's/.* in \(r_[A-Za-z0-9_]*\):.*/\1/p')"
+check "send reports the room" "$room" "r_"
+wait_wake "owns the parser" || true
+check "session A was woken exactly once" "[$(wakes 'owns the parser')]" "[1]"
+check "room history holds the message" "$(g inbox --room "$room")" "owns the parser"
+absent "a CLI with no terminal does not speak as the human" "$(g inbox --room "$room")" "human:"
+check "the hook-only session gets it at its next turn" \
+  "$(MARROW_AGENT_PID=$pid_b g watch --session smoke-b)" "owns the parser"
+
+# The two agents now trade closing pleasantries. Every one is stored; none may wake anyone, or
+# they would keep each other awake forever.
+reply() { # reply <agent pid> <socket or ""> <body>
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"claude-code"}}}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mem_reply\",\"arguments\":{\"room\":\"$room\",\"body\":\"$3\"}}}" \
+    | MARROW_AGENT_PID="$1" CLAUDE_CODE_MESSAGING_SOCKET="$2" "$marrow_mcp" --root "$msg_proj"
+}
+before="$(wc -l < "$MARROWD_WAKE_LOG" | tr -d ' ')"
+check "an ack is stored, not pushed" "$(reply "$pid_b" "" 'done, thanks!')" "acknowledgement"
+absent "the answering ack is not pushed either" "$(reply "$pid_a" "$sock_a" 'ok, sounds good')" "pushing"
+absent "nor the next one" "$(reply "$pid_b" "" 'great, all set')" "pushing"
+sleep 0.5
+check "the ack ping-pong woke nobody" "[$(wc -l < "$MARROWD_WAKE_LOG" | tr -d ' ')]" "[$before]"
+check "all three acks are in the room" "$(g inbox --room "$room")" "great, all set"
+# The guard is not simply muting the room: a real question still wakes.
+check "a real question still pushes" \
+  "$(reply "$pid_b" "" 'Which branch should the fix go to?')" "$label_a pushing"
+wait_wake "Which branch" || true
+check "and it reaches the wake path" "[$(wakes 'Which branch')]" "[1]"
+kill $sleepers 2>/dev/null || true
+sleepers=""
+check "the daemon stops on request" "$(g daemon stop)" "marrowd stopped"
+check "and stays down until needed" "$(g daemon status)" "not running"
 
 echo "==> Audit ledger: tamper-evident history"
 m log --kind observe "noticed the auth change in review" > /dev/null
@@ -290,6 +391,17 @@ check "guidance block tells the agent to recall + save" "$(cat "$proj5/CLAUDE.md
 merged="$(cat "$proj5/.claude/settings.json")"
 check "setup merged hooks into existing settings.json" "$merged" "marrow-bootstrap.sh"
 check "setup preserved the user's existing settings" "$merged" '"model"'
+# Registration went to the stub CLI, with this build's server, and nowhere else.
+check "setup registered the MCP server through the claude CLI" "$(cat "$stub_log")" "claude mcp add marrow -s user -- $marrow_mcp --root ."
+check "setup wired the Codex MCP server" "$(cat "$proj5/.codex/config.toml")" "[mcp_servers.marrow]"
+check "setup wired the Codex hooks" "$(cat "$proj5/.codex/hooks.json")" "session register --vendor codex --stdin"
+check "setup tells Codex users about its hooks" "$setup_out" "/hooks"
+absent "setup no longer claims Codex has no hooks" "$setup_out" "Codex has no hooks"
+unsetup_out="$("$marrow" --root "$proj5" uninstall 2>&1 || true)"
+check "uninstall removes the Codex hooks" "$unsetup_out" "codex hooks -> removed"
+check "uninstall removes the Claude hooks" "[$(ls "$proj5/.claude/hooks" 2>/dev/null)]" "[]"
+check "uninstall keeps the user's own settings" "$(cat "$proj5/.claude/settings.json")" '"model"'
+check "nothing was written to the sandbox's user-level agent config" "[$(ls -A "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" 2>/dev/null)]" "[]"
 
 echo "==> Bare invocation: getting-started banner"
 check "marrow with no args points to setup" "$("$marrow")" "marrow setup"
@@ -346,5 +458,12 @@ check "the chain of links was actually built" "$far" "01"
 connected="$(a recall 'JWT' --connect 8)"
 check "the directly linked memory surfaces" "$connected" "webhook-signing"
 check "a memory two links away still surfaces" "$connected" "key-rotation"
+
+echo "==> Handover brief and departure policy"
+brief="$(a handover --to ed25519:successor)"
+check "the handover brief has its sections" "$brief" "## Who knows what"
+absent "the brief for someone else holds no private memory" "$brief" "Signing keys rotate"
+check "the departure policy is readable by anyone" "$(a policy show)" 'private_memories = "stay-private"'
+check "a departure is a dry run by default" "$(a departure ed25519:leaver)" "dry run"
 
 printf '\nAll %d checks passed.\n' "$pass"

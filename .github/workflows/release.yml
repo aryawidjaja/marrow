@@ -53,7 +53,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build binaries
-        run: cargo build --release --target ${{ matrix.target }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }} --bin marrow --bin marrow-mcp --bin marrow-serve --bin marrow-server
+        run: cargo build --release --target ${{ matrix.target }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }} --bin marrow --bin marrow-mcp --bin marrowd --bin marrow-serve --bin marrow-server
       - name: Package
         shell: bash
         run: |
@@ -61,7 +61,11 @@ jobs:
           mkdir "$dist"
           ext=""
           case "${{ matrix.target }}" in *windows*) ext=".exe" ;; esac
-          for bin in marrow marrow-mcp marrow-serve marrow-server; do
+          # marrowd (the messaging daemon) ships next to marrow-mcp, which starts it on demand.
+          # On Windows it is a stub: messages are delivered at turn boundaries instead.
+          bins="marrow marrow-mcp marrow-serve marrow-server"
+          [ -z "$ext" ] && bins="$bins marrowd"
+          for bin in $bins; do
             cp "target/${{ matrix.target }}/release/$bin$ext" "$dist"/
           done
           cp README.md llms.txt LICENSE LICENSE-APACHE COMMERCIAL.md SECURITY.md "$dist"/

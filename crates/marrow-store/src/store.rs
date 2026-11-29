@@ -1,22 +1,35 @@
-//! The memory store: markdown files as the source of truth, SQLite as a derived index.
+//! The memory store.
+//!
+//! SQLite is the source of truth: every read is served from the index rows, which carry the full
+//! serialized document. The markdown files under `.marrow/memory` are a write-through export (and
+//! the input to `reindex`, a recovery tool). Each logical write is one SQLite transaction; the
+//! export and the audit-ledger append follow its commit.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use marrow_episodic::{EpisodicLog, Event, NewEvent};
-use marrow_memdocs::{to_markdown, validate, CodeAnchor, Memory, Ref, RefKind, Status, Violation};
-use rusqlite::Connection;
+use marrow_memdocs::{
+    to_markdown, validate, CodeAnchor, Memory, MemoryKind, Ref, RefKind, Status, Violation,
+    Visibility,
+};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use crate::associative::MAX_HOPS;
 use crate::config::Config;
 use crate::convert::{kind_str, status_str};
-use crate::embed::{cosine, rrf, Embedder, HashEmbedder};
+use crate::embed::{rrf, Embedder, HashEmbedder};
+use crate::identity::Identity;
 use crate::index::{self, IndexRow};
 use crate::query::{estimate_tokens, Query};
 use crate::staleness::{check_memory, StaleHit};
+use crate::team::{Access, Viewer};
+use crate::vecindex::{self, VecIndex, VecMeta};
 use crate::{integrity, util};
 
 /// Errors returned by store operations.
@@ -72,15 +85,55 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// The embedding backend, built on first use rather than in [`Store::open`]: loading a local model
+/// costs ~0.6 s and over a gigabyte, and most store calls (hooks, claims, reads) never embed.
+enum EmbedSlot {
+    Ready(Box<dyn Embedder>),
+    /// No semantic backend configured, or not compiled into this binary.
+    Off,
+    /// Configured and compiled in, but it failed to start (the reason is kept for `doctor`).
+    #[cfg_attr(not(feature = "embed-fastembed"), allow(dead_code))]
+    Failed(String),
+}
+
+/// What a write does to a memory's stored vector.
+enum VectorPlan {
+    /// The embedded text and vector space are unchanged: keep the stored vector.
+    Keep,
+    /// A fresh vector and its source fingerprint.
+    Put(Vec<f32>, String),
+    /// Embedding was expected but failed: flag the row `needs_embedding`.
+    Flag,
+    /// No embedder: leave vectors alone.
+    Skip,
+}
+
+/// One memory ready to commit: validated, signed, with its export path and vector plan.
+pub(crate) struct Pending {
+    memory: Memory,
+    rel: String,
+    vector: VectorPlan,
+}
+
 /// A Marrow memory store rooted at a project directory.
 pub struct Store {
     root: PathBuf,
     conn: Connection,
     pub(crate) config: Config,
     key: Option<Vec<u8>>,
-    pub(crate) embedder: Option<Box<dyn Embedder>>,
+    embedder: OnceCell<EmbedSlot>,
+    /// The most recent embedding failure, surfaced by [`Store::embedder_error`].
+    embed_error: RefCell<Option<String>>,
+    /// Every stored vector, loaded on first need (see [`crate::vecindex`]).
+    vectors: RefCell<Option<VecIndex>>,
     episodic: RefCell<EpisodicLog>,
     pub(crate) distiller: Box<dyn crate::consolidate::Distiller>,
+    /// Who this handle reads as; `None` is the local store owner. See [`Store::set_viewer`].
+    viewer: RefCell<Option<Viewer>>,
+    /// The tool or surface reads are attributed to in the read audit.
+    via: RefCell<String>,
+    /// This device's signing identity, loaded on first write.
+    identity: OnceCell<Option<Identity>>,
 }
 
 /// Resolve the effective store root: if `start` has no `.marrow`, walk up to the nearest ancestor
@@ -101,6 +154,23 @@ fn resolve_root(start: &Path) -> PathBuf {
     start
 }
 
+/// Map a constraint failure (the unique active-decision index) to a domain conflict.
+fn conflict_or_db(e: rusqlite::Error, memory: &Memory) -> Error {
+    match &e {
+        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
+            Error::Conflict(format!(
+                "an active decision already owns topic '{}' in project '{}'; use mem_supersede to update it, or choose a more precise topic",
+                memory.frontmatter.topic.as_deref().unwrap_or(""),
+                memory.frontmatter.scope.project_id
+            ))
+        }
+        _ => Error::Db(e.to_string()),
+    }
+}
+
+/// Meta key: writes since the last consolidation pass.
+const WRITES_KEY: &str = "writes_since_consolidation";
+
 impl Store {
     /// Initialize a new store under `root/.marrow`, creating the layout and config.
     pub fn init(root: impl AsRef<Path>) -> Result<Store, Error> {
@@ -115,7 +185,8 @@ impl Store {
         Self::open(root)
     }
 
-    /// Open an existing store (initializing the index schema if needed).
+    /// Open an existing store, creating or migrating the index schema if needed. Cheap: the
+    /// embedding model is not loaded until something needs a vector.
     pub fn open(root: impl AsRef<Path>) -> Result<Store, Error> {
         let root = resolve_root(root.as_ref());
         let marrow = root.join(".marrow");
@@ -125,10 +196,11 @@ impl Store {
         };
         fs::create_dir_all(marrow.join(".index"))?;
         let conn = Connection::open(marrow.join(".index/sqlite.db"))?;
-        // Another writer (a second device on the served backbone, say) may hold the lock; wait for
-        // it rather than failing the open.
+        // Another writer (a hook, a second session) may hold the lock; wait for it rather than
+        // failing the open.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        index::init_schema(&conn)?;
+        index::configure(&conn)?;
+        let before = index::init_schema(&conn)?;
         let key = if config.sign {
             std::env::var("MARROW_HMAC_KEY")
                 .ok()
@@ -136,22 +208,88 @@ impl Store {
         } else {
             None
         };
-        let embedder = build_embedder(&config);
         let distiller = crate::consolidate::build_distiller(&config);
         let episodic = EpisodicLog::open(&root).map_err(|e| Error::Io(e.to_string()))?;
-        Ok(Store {
+        let store = Store {
             root,
             conn,
             config,
             key,
-            embedder,
+            embedder: OnceCell::new(),
+            embed_error: RefCell::new(None),
+            vectors: RefCell::new(None),
             episodic: RefCell::new(episodic),
             distiller,
-        })
+            viewer: RefCell::new(None),
+            via: RefCell::new("api".into()),
+            identity: OnceCell::new(),
+        };
+        if before < 2 {
+            // One fold of the ledger moves the state that used to be re-folded on every call
+            // (live claims, the consolidation counter) into indexed tables.
+            let history = store.history()?;
+            store.import_claims(&history)?;
+            store.import_write_counter(&history)?;
+        }
+        Ok(store)
+    }
+
+    /// Read as `viewer` from now on (`None` = the local store owner, who sees everything), with
+    /// reads attributed to `via` in the audit. Every retrieval lane of this handle honours it.
+    pub fn set_viewer(&self, viewer: Option<Viewer>, via: &str) {
+        *self.viewer.borrow_mut() = viewer;
+        *self.via.borrow_mut() = via.to_string();
+    }
+
+    /// The viewer this handle reads as (`None` = the local store owner).
+    pub fn viewer(&self) -> Option<Viewer> {
+        self.viewer.borrow().clone()
+    }
+
+    pub(crate) fn via(&self) -> String {
+        self.via.borrow().clone()
+    }
+
+    /// Use this signing identity instead of the device's (tests, embedding).
+    pub fn set_identity(&mut self, identity: Identity) {
+        self.identity = OnceCell::from(Some(identity));
+    }
+
+    /// The device identity, created on first use. `None` if the key cannot be loaded or created:
+    /// writes then go unsigned (and read as unverified) rather than failing.
+    pub(crate) fn identity(&self) -> Option<&Identity> {
+        self.identity
+            .get_or_init(|| {
+                #[cfg(test)]
+                let home = std::env::temp_dir().join("marrow-store-unit-home");
+                #[cfg(not(test))]
+                let home = crate::identity::marrow_home();
+                Identity::load_or_create_in(&home).ok()
+            })
+            .as_ref()
+    }
+
+    /// The principal acting through this handle: the viewer's, else this device's identity.
+    pub fn principal(&self) -> String {
+        if let Some(v) = self.viewer.borrow().as_ref() {
+            return v.principal.clone();
+        }
+        self.identity()
+            .map(|i| i.principal())
+            .unwrap_or_else(|| "local".into())
+    }
+
+    /// `q` with this handle's viewer applied (it overrides any viewer the caller put in `q`).
+    pub(crate) fn scoped(&self, q: &Query) -> Query {
+        let mut q = q.clone();
+        if let Some(v) = self.viewer.borrow().clone() {
+            q.viewer = Some(v);
+        }
+        q
     }
 
     /// Append an event to the episodic / audit ledger.
-    fn record(&self, ev: NewEvent) -> Result<(), Error> {
+    pub(crate) fn record(&self, ev: NewEvent) -> Result<(), Error> {
         self.episodic
             .borrow_mut()
             .append(ev)
@@ -178,16 +316,16 @@ impl Store {
             ),
         );
         ev.data = serde_json::json!({ "query": query, "ids": ids });
-        index::bump_recalls(&self.conn, ids).map_err(|e| Error::Db(e.to_string()))?;
+        let tx = self.conn.unchecked_transaction()?;
+        index::bump_recalls(&tx, ids)?;
+        tx.commit()?;
         self.record(ev)
     }
 
     /// How many times each memory has been recalled. A memory that keeps proving useful is easier
     /// to recall again; one nobody ever reaches for stays where it is.
     pub fn recall_counts(&self) -> Result<HashMap<String, u32>, Error> {
-        index::recall_counts(&self.conn)
-            .map(|v| v.into_iter().collect())
-            .map_err(|e| Error::Db(e.to_string()))
+        Ok(index::recall_counts(&self.conn)?.into_iter().collect())
     }
 
     /// Rebuild the recall counts from the episodic ledger. Every retrieval Marrow has ever served
@@ -205,7 +343,9 @@ impl Store {
             }
         }
         let flat: Vec<(String, u32)> = counts.into_iter().collect();
-        index::reset_recalls(&self.conn, &flat).map_err(|e| Error::Db(e.to_string()))?;
+        let tx = self.conn.unchecked_transaction()?;
+        index::reset_recalls(&tx, &flat)?;
+        tx.commit()?;
         Ok(flat.len())
     }
 
@@ -221,6 +361,11 @@ impl Store {
         let mut ev = NewEvent::new(kind, actor, summary);
         ev.data = data;
         self.record(ev)
+    }
+
+    /// The SQLite connection, for sibling modules (coordination, consolidation).
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     /// The full episodic / audit history, oldest first.
@@ -239,6 +384,37 @@ impl Store {
             .map_err(|e| Error::Io(e.to_string()))
     }
 
+    /// `events` as this handle's viewer may see them. The store owner sees everything. Anyone else
+    /// sees events about memories they may read and coordination (claims, progress), never recall
+    /// queries, messages or session goals, and never the raw `data`.
+    pub fn visible_events(&self, events: Vec<Event>) -> Result<Vec<Event>, Error> {
+        if self.viewer().is_none_or(|v| v.is_owner_of_store) {
+            return Ok(events);
+        }
+        let q = self.scoped(&Query::default());
+        let now = util::now_rfc3339();
+        let mut seen: HashMap<String, bool> = HashMap::new();
+        let mut out = Vec::new();
+        for mut e in events {
+            let keep = match e.memory_id.as_deref() {
+                Some(id) => match seen.get(id) {
+                    Some(v) => *v,
+                    None => {
+                        let v = index::visible_one(&self.conn, id, &q, &now)?.is_some();
+                        seen.insert(id.to_string(), v);
+                        v
+                    }
+                },
+                None => matches!(e.kind.as_str(), "claim" | "release" | "renew" | "progress"),
+            };
+            if keep && !matches!(e.kind.as_str(), "retrieve" | "message" | "session_started") {
+                e.data = serde_json::Value::Null;
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+
     /// Verify the audit chain. `Ok(())` if intact, else the `seq` of the first broken entry.
     pub fn verify_log(&self) -> Result<(), u64> {
         self.episodic.borrow().verify()
@@ -251,7 +427,8 @@ impl Store {
 
     /// Inject an embedder (used by tests and embedding integrations).
     pub fn set_embedder(&mut self, embedder: Box<dyn Embedder>) {
-        self.embedder = Some(embedder);
+        self.embedder = OnceCell::from(EmbedSlot::Ready(embedder));
+        *self.vectors.get_mut() = None;
     }
 
     /// Inject a distiller (used by tests and to plug in an LLM-backed consolidator).
@@ -269,11 +446,31 @@ impl Store {
         &self.config.embedding.provider
     }
 
-    /// Whether semantic retrieval is actually usable in this process. A config can request
-    /// `fastembed`/`http` while the binary was built without that feature; reporting only the
-    /// configured name would falsely claim semantic search is active.
+    /// Whether semantic retrieval is usable in this process: an embedder was injected or built, or
+    /// the configured backend is compiled in and has not failed. Answering does not load the model.
     pub fn semantic_active(&self) -> bool {
-        self.embedder.is_some()
+        match self.embedder.get() {
+            Some(EmbedSlot::Ready(_)) => true,
+            Some(_) => false,
+            None => provider_compiled(&self.config.embedding.provider),
+        }
+    }
+
+    /// Why semantic search is degraded, if it is: the backend failed to start, or the last embed
+    /// failed. `None` when healthy (or simply not configured).
+    pub fn embedder_error(&self) -> Option<String> {
+        if let Some(EmbedSlot::Failed(reason)) = self.embedder.get() {
+            return Some(reason.clone());
+        }
+        self.embed_error.borrow().clone()
+    }
+
+    /// The embedder, building it on first use.
+    pub(crate) fn embedder(&self) -> Option<&dyn Embedder> {
+        match self.embedder.get_or_init(|| build_embedder(&self.config)) {
+            EmbedSlot::Ready(e) => Some(e.as_ref()),
+            _ => None,
+        }
     }
 
     fn memory_dir(&self) -> PathBuf {
@@ -289,56 +486,155 @@ impl Store {
         )
     }
 
-    /// A memory's file lives under its kind, so changing the kind moves the file. Drop the copy at
-    /// the old path, or the id would exist twice on disk and a later reindex could pick either.
-    fn drop_stale_file(&self, id: &str, rel: &str) {
-        let Ok(Some(old)) = index::path_of(&self.conn, id) else {
-            return;
-        };
-        if old != rel {
-            let _ = fs::remove_file(self.memory_dir().join(old));
+    /// Fill in id, timestamps, and project, then validate.
+    fn stamp(&self, memory: &mut Memory) -> Result<(), Error> {
+        let now = util::now_rfc3339();
+        let fm = &mut memory.frontmatter;
+        if fm.id.trim().is_empty() {
+            fm.id = Ulid::new().to_string();
         }
+        if fm.created_at.trim().is_empty() {
+            fm.created_at = now.clone();
+        }
+        fm.updated_at = now;
+        if fm.scope.project_id.trim().is_empty() {
+            fm.scope.project_id = self.config.project_id.clone();
+        }
+        validate(memory).map_err(Error::Invalid)
     }
 
-    /// Validate, sign, persist atomically, and index a memory. Returns its id.
-    pub fn write(&self, memory: &mut Memory) -> Result<String, Error> {
-        let now = util::now_rfc3339();
-        {
-            let fm = &mut memory.frontmatter;
-            if fm.id.trim().is_empty() {
-                fm.id = Ulid::new().to_string();
-            }
-            if fm.created_at.trim().is_empty() {
-                fm.created_at = now.clone();
-            }
-            fm.updated_at = now;
-            if fm.scope.project_id.trim().is_empty() {
-                fm.scope.project_id = self.config.project_id.clone();
-            }
+    /// Sign with this device's Ed25519 identity (and the shared HMAC when configured). The signer
+    /// is set first because the signed bytes cover it.
+    pub(crate) fn sign(&self, memory: &mut Memory) -> Result<(), Error> {
+        let identity = self.identity();
+        if let Some(id) = identity {
+            memory.frontmatter.signer = Some(id.public_key_hex());
         }
-
-        validate(memory).map_err(Error::Invalid)?;
-        if let Some(existing_id) = self.enforce_unique_active_topic(memory)? {
-            memory.frontmatter.id = existing_id.clone();
-            return Ok(existing_id);
-        }
-
         if self.config.sign {
             let key = self.key.as_ref().ok_or(Error::Unsigned)?;
             memory.frontmatter.hmac = Some(integrity::sign(memory, key));
         }
-
-        let rel = self.rel_path(memory);
-        let abs = self.memory_dir().join(&rel);
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(id) = identity {
+            memory.frontmatter.signature = Some(id.sign_memory(memory));
         }
-        atomic_write(&abs, &to_markdown(memory))?;
-        self.drop_stale_file(&memory.frontmatter.id, &rel);
+        Ok(())
+    }
 
-        index::upsert(&self.conn, &self.row_of(memory, &rel))?;
-        self.embed_memory(memory)?;
+    /// A new memory belongs to whoever writes it and starts private; an existing one keeps both.
+    fn own(&self, memory: &mut Memory) -> Result<(), Error> {
+        let fresh = index::path_of(&self.conn, &memory.frontmatter.id)?.is_none();
+        let fm = &mut memory.frontmatter;
+        if fm.owner.is_none() {
+            fm.owner = Some(self.principal());
+        }
+        if fm.visibility.is_none() && fresh {
+            fm.visibility = Some(Visibility::Private);
+        }
+        Ok(())
+    }
 
+    /// Decide what a write does to the memory's vector. Runs the model only when the embedded text
+    /// (or the vector space) changed, so status flips and supersedes never re-embed.
+    fn plan_vector(&self, memory: &Memory) -> VectorPlan {
+        let embedder = match self.embedder.get_or_init(|| build_embedder(&self.config)) {
+            EmbedSlot::Ready(e) => e,
+            EmbedSlot::Failed(_) => return VectorPlan::Flag,
+            EmbedSlot::Off => return VectorPlan::Skip,
+        };
+        let text = embed_text(memory);
+        let src = vector_src(&embedder.space(), &text);
+        if index::vector_src(&self.conn, &memory.frontmatter.id)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s == src)
+        {
+            return VectorPlan::Keep;
+        }
+        match embedder.embed_passages(std::slice::from_ref(&text)) {
+            Ok(mut v) if v.len() == 1 => VectorPlan::Put(v.remove(0), src),
+            Ok(_) => self.embed_failed("backend returned the wrong number of vectors".into()),
+            Err(e) => self.embed_failed(e.to_string()),
+        }
+    }
+
+    fn embed_failed(&self, reason: String) -> VectorPlan {
+        *self.embed_error.borrow_mut() = Some(reason);
+        VectorPlan::Flag
+    }
+
+    pub(crate) fn pending(&self, memory: &Memory) -> Pending {
+        Pending {
+            rel: self.rel_path(memory),
+            vector: self.plan_vector(memory),
+            memory: memory.clone(),
+        }
+    }
+
+    /// Commit memories in ONE transaction (rows, vectors, the write counter), then export their
+    /// markdown and keep the in-process vector index in step. A failed commit changes nothing.
+    pub(crate) fn commit(&self, items: Vec<Pending>) -> Result<(), Error> {
+        let mut stale_files = Vec::new();
+        {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            for p in &items {
+                let id = &p.memory.frontmatter.id;
+                if let Some(old) = index::path_of(&tx, id)? {
+                    if old != p.rel {
+                        stale_files.push(old);
+                    }
+                }
+                index::upsert(&tx, &row_of(&p.memory, &p.rel))
+                    .map_err(|e| conflict_or_db(e, &p.memory))?;
+                match &p.vector {
+                    VectorPlan::Keep => index::set_needs_embedding(&tx, id, false)?,
+                    VectorPlan::Put(v, src) => {
+                        index::upsert_vector(&tx, id, v, src)?;
+                        index::set_needs_embedding(&tx, id, false)?;
+                    }
+                    VectorPlan::Flag => index::set_needs_embedding(&tx, id, true)?,
+                    VectorPlan::Skip => {}
+                }
+            }
+            let writes = index::meta_get(&tx, WRITES_KEY)?
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            index::meta_set(&tx, WRITES_KEY, &(writes + items.len()).to_string())?;
+            tx.commit()?;
+        }
+        for p in &items {
+            self.sync_vector(&p.memory.frontmatter.id)?;
+        }
+        // The rows are committed and are what every read serves; the markdown is their export.
+        for p in &items {
+            let abs = self.memory_dir().join(&p.rel);
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            atomic_write(&abs, &to_markdown(&p.memory)).map_err(|e| {
+                Error::Io(format!(
+                    "saved {} but its markdown export failed: {e}",
+                    p.memory.frontmatter.id
+                ))
+            })?;
+        }
+        // A memory's file lives under its kind, so changing the kind moves the file. Drop the copy
+        // at the old path, or the id would exist twice on disk and a later reindex could pick either.
+        for old in stale_files {
+            let _ = fs::remove_file(self.memory_dir().join(old));
+        }
+        Ok(())
+    }
+
+    /// Validate, sign, persist in one transaction, export, and audit a memory. Returns its id.
+    pub fn write(&self, memory: &mut Memory) -> Result<String, Error> {
+        self.stamp(memory)?;
+        self.own(memory)?;
+        if let Some(existing_id) = self.enforce_unique_active_topic(memory, &[])? {
+            memory.frontmatter.id = existing_id.clone();
+            return Ok(existing_id);
+        }
+        self.sign(memory)?;
+        self.commit(vec![self.pending(memory)])?;
         let fm = &memory.frontmatter;
         let summary = format!(
             "wrote {} '{}'",
@@ -412,7 +708,8 @@ impl Store {
     }
 
     /// Edit a memory in place, keeping its id and lineage: update topic, body, and/or tags, then
-    /// rewrite the markdown, re-index, and re-embed. Returns false if there is no such memory.
+    /// re-index, re-embed (only if the text changed), and export. Returns false if there is no such
+    /// memory.
     pub fn update(
         &self,
         id: &str,
@@ -420,7 +717,7 @@ impl Store {
         body: Option<String>,
         tags: Option<Vec<String>>,
     ) -> Result<bool, Error> {
-        let Some(mut memory) = self.read(id)? else {
+        let Some(mut memory) = self.read_visible(id)? else {
             return Ok(false);
         };
         if let Some(t) = topic {
@@ -434,15 +731,11 @@ impl Store {
         }
         memory.frontmatter.updated_at = util::now_rfc3339();
         validate(&memory).map_err(Error::Invalid)?;
-        if self.config.sign {
-            let key = self.key.as_ref().ok_or(Error::Unsigned)?;
-            memory.frontmatter.hmac = Some(integrity::sign(&memory, key));
-        }
-        let rel = self.rel_path(&memory);
-        atomic_write(&self.memory_dir().join(&rel), &to_markdown(&memory))?;
-        self.drop_stale_file(id, &rel);
-        index::upsert(&self.conn, &self.row_of(&memory, &rel))?;
-        self.embed_memory(&memory)?;
+        // An edit may rename a decision onto a topic another active decision owns. An identical
+        // body under that topic is not a conflict for an edit; it just stays a separate memory.
+        let _ = self.enforce_unique_active_topic(&memory, &[id])?;
+        self.sign(&mut memory)?;
+        self.commit(vec![self.pending(&memory)])?;
         let summary = format!(
             "edited '{}'",
             memory.frontmatter.topic.as_deref().unwrap_or(id)
@@ -451,67 +744,69 @@ impl Store {
         Ok(true)
     }
 
-    /// Delete a memory outright: remove its markdown file, index row, and embedding. Returns false
-    /// if there is no such memory.
+    /// Delete a memory outright: remove its row, embedding, recall count, and markdown file.
+    /// Returns false if there is no such memory.
     pub fn delete(&self, id: &str) -> Result<bool, Error> {
+        if self.read_visible(id)?.is_none() {
+            return Ok(false);
+        }
         let Some(rel) = index::path_of(&self.conn, id)? else {
             return Ok(false);
         };
+        let tx = self.conn.unchecked_transaction()?;
+        index::delete(&tx, id)?;
+        tx.commit()?;
+        self.sync_vector(id)?;
         let _ = fs::remove_file(self.memory_dir().join(rel));
-        index::delete(&self.conn, id)?;
         self.record(NewEvent::new("delete", "web", &format!("deleted {id}")).memory(id))?;
         Ok(true)
     }
 
-    /// Embed a memory's topic+body and store the vector, if an embedder is configured.
-    fn embed_memory(&self, memory: &Memory) -> Result<(), Error> {
-        if let Some(embedder) = &self.embedder {
-            let text = embed_text(memory);
-            if let Ok(vec) = embedder.embed_one(&text) {
-                index::upsert_vector(&self.conn, &memory.frontmatter.id, &vec)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Active decisions are versioned nodes: at most one per (topic, project). Facts/entities may
-    /// share a topic as a deliberate cluster, but an exact repeated write of any kind is
-    /// idempotent rather than growing the store.
+    /// Active decisions are versioned nodes: at most one per (topic, project), compared
+    /// case-insensitively (the partial unique index enforces the same rule inside SQLite). Facts and
+    /// entities may share a topic as a deliberate cluster, but an exact repeated write of any kind
+    /// is idempotent rather than growing the store.
     ///
-    /// Returns the existing id for an exact retry.
-    fn enforce_unique_active_topic(&self, memory: &Memory) -> Result<Option<String>, Error> {
-        use marrow_memdocs::Status;
+    /// Returns the existing id for an exact retry. `ignore` lists ids that are not competitors (the
+    /// memory being superseded or edited).
+    pub(crate) fn enforce_unique_active_topic(
+        &self,
+        memory: &Memory,
+        ignore: &[&str],
+    ) -> Result<Option<String>, Error> {
         let fm = &memory.frontmatter;
         if fm.status != Status::Active {
             return Ok(None);
         }
-        let Some(topic) = &fm.topic else {
+        let Some(topic) = fm.topic.as_deref().filter(|t| !t.trim().is_empty()) else {
             return Ok(None);
         };
-        let q = Query {
-            kind: Some(fm.kind),
-            status: Some(Status::Active),
-            topic: Some(topic.clone()),
-            project_id: Some(fm.scope.project_id.clone()),
-            ..Query::default()
-        };
-        let clash = index::query(&self.conn, &q, &util::now_rfc3339())?
-            .into_iter()
-            .find(|row| row.id != fm.id);
-        let Some(existing) = clash else {
+        let mut skip = ignore.to_vec();
+        skip.push(&fm.id);
+        let Some((existing, body)) = index::topic_owner(
+            &self.conn,
+            &fm.scope.project_id,
+            kind_str(fm.kind),
+            topic,
+            &skip,
+            match fm.visibility() {
+                Visibility::Team => ("team", ""),
+                Visibility::Private => ("private", fm.owner.as_deref().unwrap_or("")),
+            },
+        )?
+        else {
             return Ok(None);
         };
-        let same_kind = existing.kind == kind_str(fm.kind);
         let normalize = |body: &str| body.split_whitespace().collect::<Vec<_>>().join(" ");
-        if same_kind && normalize(&existing.body) == normalize(&memory.body) {
-            return Ok(Some(existing.id));
+        if normalize(&body) == normalize(&memory.body) {
+            return Ok(Some(existing));
         }
-        if fm.kind != marrow_memdocs::MemoryKind::Decision {
+        if fm.kind != MemoryKind::Decision {
             return Ok(None);
         }
         Err(Error::Conflict(format!(
-            "active decision {} already owns topic '{topic}' in project '{}'; use mem_supersede(id=\"{}\", ...) to update it, or choose a more precise topic",
-            existing.id, fm.scope.project_id, existing.id
+            "active decision {existing} already owns topic '{topic}' in project '{}'; use mem_supersede(id=\"{existing}\", ...) to update it, or choose a more precise topic",
+            fm.scope.project_id
         )))
     }
 
@@ -519,7 +814,28 @@ impl Store {
     /// serialized document, so the exported markdown file is never read. The row is the source of
     /// truth for reads, so an out-of-band edit to a markdown file on disk is invisible to `read`
     /// until a `reindex` rebuilds the rows from disk.
+    ///
+    /// A memory the viewer may not see reads exactly like a missing one. A read of someone else's
+    /// memory is recorded in the read audit.
     pub fn read(&self, id: &str) -> Result<Option<Memory>, Error> {
+        let memory = self.read_visible(id)?;
+        if let Some(m) = &memory {
+            self.note_reads([(id, m.frontmatter.owner.as_deref().unwrap_or(""))])?;
+        }
+        Ok(memory)
+    }
+
+    /// [`Store::read`] without the audit record, for reads the store makes on its own behalf.
+    pub(crate) fn read_visible(&self, id: &str) -> Result<Option<Memory>, Error> {
+        let q = self.scoped(&Query::default());
+        match index::visible_one(&self.conn, id, &q, &util::now_rfc3339())? {
+            Some(row) => Ok(Some(self.hydrate(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Read regardless of viewer, for store maintenance (consolidation, re-embedding).
+    pub(crate) fn read_any(&self, id: &str) -> Result<Option<Memory>, Error> {
         let Some(row) = index::query_one(&self.conn, id)? else {
             return Ok(None);
         };
@@ -541,7 +857,7 @@ impl Store {
     pub fn list(&self) -> Result<Vec<IndexRow>, Error> {
         Ok(index::query(
             &self.conn,
-            &Query::default(),
+            &self.scoped(&Query::default()),
             &util::now_rfc3339(),
         )?)
     }
@@ -549,10 +865,14 @@ impl Store {
     /// A cheap fingerprint of the store's current state: enough to tell whether anything changed,
     /// without reading a single memory body. The dashboard polls this, so it must stay trivial.
     pub fn revision(&self) -> Result<String, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM memories WHERE status = 'active'",
-        )?;
-        let (count, latest): (i64, String) = stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (where_sql, binds) = self.active_filter();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM memories m {where_sql}"
+        ))?;
+        let (count, latest): (i64, String) = stmt
+            .query_row(rusqlite::params_from_iter(binds.iter()), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
         Ok(format!("{count}:{latest}"))
     }
 
@@ -561,11 +881,12 @@ impl Store {
     /// exists instead of inventing a near-duplicate ("auth" vs "authentication"). Memories with no
     /// area are reported under an empty name; they stay fully searchable, they're just unfiled.
     pub fn areas(&self) -> Result<Vec<(String, usize)>, Error> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT area, COUNT(*) FROM memories WHERE status = 'active' GROUP BY area")?;
+        let (where_sql, binds) = self.active_filter();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT area, COUNT(*) FROM memories m {where_sql} GROUP BY area"
+        ))?;
         let mut areas: Vec<(String, usize)> = stmt
-            .query_map([], |r| {
+            .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
             })?
             .collect::<Result<_, _>>()?;
@@ -573,22 +894,64 @@ impl Store {
         Ok(areas)
     }
 
+    /// `WHERE` for the active memories this viewer may see (counts must not reveal hidden ones).
+    fn active_filter(&self) -> (String, Vec<String>) {
+        let q = self.scoped(&Query {
+            status: Some(Status::Active),
+            ..Query::default()
+        });
+        index::filters(&q, &util::now_rfc3339())
+    }
+
     /// Structured query, loading full memories under an optional token budget.
     pub fn query(&self, q: &Query) -> Result<Vec<Memory>, Error> {
-        let rows = index::query(&self.conn, q, &util::now_rfc3339())?;
+        let rows = index::query(&self.conn, &self.scoped(q), &util::now_rfc3339())?;
         self.load_budgeted(rows, q.max_tokens)
     }
 
-    /// The stored embedding vector for every active memory, so meaning can be compared across
-    /// stores (e.g. cross-project links in the hive). Empty when the store has no embeddings.
+    /// Run `f` over the in-process vector index, loading it (one query) on first use and reloading
+    /// it when another connection has committed since.
+    pub(crate) fn with_vectors<R>(&self, f: impl FnOnce(&VecIndex) -> R) -> Result<R, Error> {
+        let dv = vecindex::data_version(&self.conn)?;
+        let mut slot = self.vectors.borrow_mut();
+        let fresh = slot.as_ref().is_some_and(|ix| ix.data_version == dv);
+        if !fresh {
+            *slot = Some(VecIndex::load(&self.conn)?);
+        }
+        match slot.as_ref() {
+            Some(ix) => Ok(f(ix)),
+            None => Err(Error::Db("vector index unavailable".into())),
+        }
+    }
+
+    /// Bring one memory's entry in the loaded vector index up to date after this store wrote it.
+    fn sync_vector(&self, id: &str) -> Result<(), Error> {
+        let mut slot = self.vectors.borrow_mut();
+        let Some(ix) = slot.as_mut() else {
+            return Ok(()); // not loaded yet: the first load will read the committed state
+        };
+        match vecindex::load_one(&self.conn, id)? {
+            Some((meta, Some(v))) => ix.upsert(id, meta, v),
+            Some((meta, None)) => {
+                ix.set_meta(id, meta);
+                ix.remove(id);
+            }
+            None => ix.remove(id),
+        }
+        Ok(())
+    }
+
+    /// The stored embedding vector (unit length) for every active memory, so meaning can be
+    /// compared across stores (e.g. cross-project links in the hive). Empty when the store has no
+    /// embeddings.
     pub fn vectors(&self) -> Result<Vec<(String, Vec<f32>)>, Error> {
-        let ids: Vec<String> = self
-            .list()?
-            .into_iter()
-            .filter(|r| r.status == "active")
-            .map(|r| r.id)
-            .collect();
-        Ok(index::vectors_for(&self.conn, &ids)?)
+        let access = self.access(&Query::default())?;
+        self.with_vectors(|ix| {
+            ix.iter()
+                .filter(|(id, m, _)| m.status == "active" && access.sees(id, m))
+                .map(|(id, _, v)| (id.to_string(), v.to_vec()))
+                .collect()
+        })
     }
 
     /// Keyword-lane retrieval candidates for `text`, capped at `limit`: the FTS/BM25 hits, topic-tier
@@ -599,95 +962,82 @@ impl Store {
         text: &str,
         limit: usize,
     ) -> Result<Vec<IndexRow>, Error> {
+        self.keyword_candidates_in(text, &Query::default(), limit)
+    }
+
+    fn keyword_candidates_in(
+        &self,
+        text: &str,
+        scope: &Query,
+        limit: usize,
+    ) -> Result<Vec<IndexRow>, Error> {
         let now = util::now_rfc3339();
-        let candidates = index::search(&self.conn, text, &Query::default(), &now)?;
+        let scope = self.scoped(scope);
+        let candidates = index::search(&self.conn, text, &scope, &now, index::KEYWORD_POOL)?;
         let mut ranked = crate::rank::rerank(candidates, text);
         ranked.truncate(limit);
         Ok(ranked)
     }
 
-    /// The `top_k` active memories nearest `seed` by embedding cosine, as `(id, score)`. Empty when
-    /// the store has no embeddings. Brute-force over the stored vectors — the local counterpart to a
-    /// Postgres pgvector ANN search.
+    /// The `top_k` memories nearest `seed` by cosine that pass the structured `filter`, as
+    /// `(id, score)`. The filter is applied BEFORE the top-k (post-filtering a global top-k would
+    /// drop matching-but-lower-cosine rows). Empty when the store has no embeddings.
     pub(crate) fn vector_candidates(
         &self,
         seed: &[f32],
         top_k: usize,
         filter: &Query,
     ) -> Result<Vec<(String, f32)>, Error> {
-        // Push the structured filter INTO the search: restrict the candidate rows FIRST, then take the
-        // top-k. A Postgres backend does this as a filtered pgvector ANN; locally it is a filter over
-        // the active-vector scan. Post-filtering a global top-k would drop matching-but-lower-cosine
-        // rows and is exactly the regression this avoids.
-        let allowed = self.filter_ids(filter)?;
-        let mut scored: Vec<(String, f32)> = self
-            .vectors()?
-            .into_iter()
-            .filter(|(id, _)| allowed.as_ref().is_none_or(|set| set.contains(id)))
-            .map(|(id, v)| (id, cosine(seed, &v)))
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k);
-        Ok(scored)
+        let now = util::now_rfc3339();
+        let filter = self.scoped(filter);
+        let access = Access::resolve(self, &filter, &now)?;
+        self.with_vectors(|ix| {
+            ix.top_k(seed, top_k, |id, m| {
+                m.matches(&filter, &now) && access.sees(id, m)
+            })
+        })
     }
 
-    /// The id allow-set a structured `filter` selects, or `None` when the filter is unconstrained (no
-    /// restriction to intersect). Used to scope the vector lane without loading any embeddings.
-    fn filter_ids(
-        &self,
-        filter: &Query,
-    ) -> Result<Option<std::collections::HashSet<String>>, Error> {
-        let unconstrained = filter.kind.is_none()
-            && filter.status.is_none()
-            && filter.topic.is_none()
-            && filter.project_id.is_none()
-            && filter.min_confidence.is_none()
-            && filter.tag.is_none()
-            && !filter.exclude_expired;
-        if unconstrained {
-            return Ok(None);
-        }
-        let now = util::now_rfc3339();
-        Ok(Some(
-            index::query(&self.conn, filter, &now)?
-                .into_iter()
-                .map(|r| r.id)
-                .collect(),
-        ))
+    /// The vector-lane permission filter for this handle's viewer (or `q`'s).
+    pub(crate) fn access(&self, q: &Query) -> Result<Access, Error> {
+        Access::resolve(self, &self.scoped(q), &util::now_rfc3339())
     }
 
     /// Assemble the bounded recall corpus: the keyword and vector candidates for the query, plus the
-    /// edge-neighbourhood reachable from them within [`MAX_HOPS`], and their vectors. This is the
-    /// whole-store `list()`+`vectors()` load's replacement — every row it pulls is a bounded index
-    /// lookup, so the work is `O(candidates + their neighbourhood)`, never `O(store)`. An
-    /// [`EdgeCorpus`] built over the result carries the same edges the full scan would for every node
-    /// activation actually reaches, so spreading over it matches the full-scan recall.
+    /// edge-neighbourhood reachable from them within [`MAX_HOPS`], and their vectors. Every row it
+    /// pulls is a bounded index lookup, so the work is `O(candidates + their neighbourhood)`, never
+    /// `O(store)`. Every lane honours `scope` (project, kind, status, confidence, validity), so a
+    /// neighbour can never come from outside the query's scope.
     pub(crate) fn bounded_corpus(
         &self,
         seeds: &[Memory],
         text: &str,
+        scope: &Query,
         candidates: usize,
     ) -> Result<BoundedCorpus, Error> {
         let half = candidates.div_ceil(2);
-        // One loader per recall: the active vector set is read once, and every topic/tag star is
-        // memoised, so a dense store costs one vector load plus one query per DISTINCT topic/tag —
-        // never one per node.
-        let mut neigh = Neighborhood::new(self)?;
+        let scope = &self.scoped(scope);
+        let mut neigh = Neighborhood::new(self, scope.clone())?;
         let mut selected: std::collections::BTreeMap<String, IndexRow> =
             std::collections::BTreeMap::new();
 
-        // Base lane 1 — keyword (FTS/BM25).
+        // Base lane 1 — keyword (FTS/BM25), scoped.
         neigh.stats.keyword_candidate_calls += 1;
-        for row in self.keyword_candidates(text, half)? {
+        for row in self.keyword_candidates_in(text, scope, half)? {
             selected.entry(row.id.clone()).or_insert(row);
         }
-        // Base lane 2 — vector (top-k over the once-loaded active set; the pgvector-ANN seam).
-        if let Some(embedder) = &self.embedder {
-            if let Ok(qvec) = embedder.embed_one(text) {
-                for id in neigh.query_vector_candidates(&qvec, half) {
-                    if let std::collections::btree_map::Entry::Vacant(entry) = selected.entry(id) {
-                        if let Some(row) = index::query_one(&self.conn, entry.key())? {
-                            entry.insert(row);
+        // Base lane 2 — vector top-k, scoped. Skipped (and the model never loaded) when the store
+        // holds no vectors.
+        if self.with_vectors(|ix| ix.len())? > 0 {
+            if let Some(embedder) = self.embedder() {
+                if let Ok(qvec) = embedder.embed_query(text) {
+                    for (id, _) in self.vector_candidates(&qvec, half, scope)? {
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            selected.entry(id)
+                        {
+                            if let Some(row) = neigh.row(entry.key())? {
+                                entry.insert(row);
+                            }
                         }
                     }
                 }
@@ -695,7 +1045,7 @@ impl Store {
         }
         // Seeds are the retrieval result proper; anchor them even if the lanes above capped them out.
         for seed in seeds {
-            if let Some(row) = index::query_one(&self.conn, &seed.frontmatter.id)? {
+            if let Some(row) = neigh.row(&seed.frontmatter.id)? {
                 selected.entry(seed.frontmatter.id.clone()).or_insert(row);
             }
         }
@@ -717,12 +1067,12 @@ impl Store {
         }
 
         neigh.stats.corpus_nodes = selected.len();
-        let vectors: HashMap<String, Vec<f32>> = neigh
-            .vectors
-            .iter()
-            .filter(|(id, _)| selected.contains_key(id))
-            .cloned()
-            .collect();
+        let vectors: HashMap<String, Vec<f32>> = self.with_vectors(|ix| {
+            selected
+                .keys()
+                .filter_map(|id| ix.get(id).map(|v| (id.clone(), v.to_vec())))
+                .collect()
+        })?;
         let rows: Vec<IndexRow> = selected.into_values().collect();
         Ok(BoundedCorpus {
             rows,
@@ -733,44 +1083,53 @@ impl Store {
     }
 
     /// Semantic neighbours: for each active memory, up to `top_k` others whose embedding cosine is
-    /// at least `min_sim`. Each pair appears once. Empty when the store has no real (non-hash)
-    /// embeddings — meaning-based links need a semantic backend.
+    /// at least `min_sim`. Each pair appears once. Empty when the store has no embeddings.
     pub fn related(&self, top_k: usize, min_sim: f32) -> Result<Vec<(String, String, f32)>, Error> {
-        let vecs = index::vectors_for(
-            &self.conn,
-            &self
-                .list()?
-                .into_iter()
-                .filter(|r| r.status == "active")
-                .map(|r| r.id)
-                .collect::<Vec<_>>(),
-        )?;
-        let mut edges = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        // Each node's nearest neighbours come from the vector top-k primitive — a pgvector ANN query
-        // on a hosted backend — rather than a hand-rolled cosine against every other vector. `+1`
-        // absorbs the node's own vector (cosine 1.0); the rest are its true neighbours.
-        for (id, vector) in &vecs {
-            for (target, sim) in self.vector_candidates(vector, top_k + 1, &Query::default())? {
-                if &target == id || sim < min_sim {
+        // ponytail: all-pairs brute force, O(N² · dim) — ~0.1 s at 1k memories. Precompute per-node
+        // neighbours on write if the dashboard ever needs this at 10k+.
+        let access = self.access(&Query::default())?;
+        self.with_vectors(|ix| {
+            let mut edges = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for (id, meta, v) in ix.iter() {
+                if meta.status != "active" || !access.sees(id, meta) {
                     continue;
                 }
-                let (lo, hi) = if id < &target {
-                    (id.clone(), target)
-                } else {
-                    (target, id.clone())
-                };
-                if seen.insert((lo.clone(), hi.clone())) {
-                    edges.push((lo, hi, sim));
+                for (target, sim) in ix.top_k(v, top_k + 1, |t, m| {
+                    t != id && m.status == "active" && access.sees(t, m)
+                }) {
+                    if sim < min_sim {
+                        continue;
+                    }
+                    let (lo, hi) = if id < target.as_str() {
+                        (id.to_string(), target)
+                    } else {
+                        (target, id.to_string())
+                    };
+                    if seen.insert((lo.clone(), hi.clone())) {
+                        edges.push((lo, hi, sim));
+                    }
                 }
             }
-        }
-        Ok(edges)
+            edges
+        })
     }
 
     /// Configured response-rendering mode (full bodies vs terse budgeted lines).
     pub fn retrieval_mode(&self) -> crate::config::ResponseMode {
         self.config.retrieval.response_mode
+    }
+
+    /// The scope a text search runs in: the caller's hard filters, with `topic`/`tag` removed (they
+    /// are hints, see [`Store::search`]) and status defaulting to active, so superseded and
+    /// deprecated memories never answer a question unless the caller asks for that status.
+    pub(crate) fn search_scope(q: &Query) -> Query {
+        Query {
+            topic: None,
+            tag: None,
+            status: Some(q.status.unwrap_or(Status::Active)),
+            ..q.clone()
+        }
     }
 
     /// Hybrid search: keyword (FTS5/BM25) fused with semantic (vector cosine) via weighted
@@ -781,10 +1140,11 @@ impl Store {
     /// never visibility. Answering "I know nothing" while holding the answer is the one failure
     /// a memory store cannot afford — the caller acts on the silence. Scope stays hard:
     /// `project_id`, `kind`, `status` and confidence still exclude, because those are contracts
-    /// about what may be seen rather than opinions about what is relevant. Callers who want
-    /// exact matching have [`Store::query`], where filtering is the whole point.
+    /// about what may be seen rather than opinions about what is relevant. Status defaults to
+    /// active. Callers who want exact matching have [`Store::query`].
+    ///
+    /// `limit` is applied to the fused, reranked list — never to a lane before ranking.
     pub fn search(&self, text: &str, q: &Query) -> Result<Vec<Memory>, Error> {
-        let now = util::now_rfc3339();
         // Fold the hints into the query text so they widen retrieval and feed the topic-tier
         // reranker, then drop them from the structured filter so they cannot exclude anything.
         let hints: Vec<&str> = [q.topic.as_deref(), q.tag.as_deref()]
@@ -797,60 +1157,67 @@ impl Store {
         } else {
             format!("{text} {}", hints.join(" "))
         };
-        let scoped = Query {
-            topic: None,
-            tag: None,
-            ..q.clone()
-        };
+        let scoped = self.scoped(&Self::search_scope(q));
 
-        // Keyword lane: bm25-ordered candidates, then topic-tier reranked so a strong topic
-        // match outranks a merely body-dense one.
-        let candidates = index::search(&self.conn, &seek, &scoped, &now)?;
-        let keyword: Vec<String> = crate::rank::rerank(candidates, &seek)
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
+        // Keyword lane: a bm25-ordered pool, topic-tier reranked so a strong topic match outranks a
+        // merely body-dense one.
+        let keyword_rows = self.keyword_candidates_in(&seek, &scoped, index::KEYWORD_POOL)?;
+        let keyword: Vec<String> = keyword_rows.iter().map(|r| r.id.clone()).collect();
 
         let w = q
             .hybrid_weight
             .unwrap_or(self.config.embedding.default_weight);
-        let semantic = match (&self.embedder, w > 0.0) {
-            (Some(embedder), true) => {
-                self.semantic_ranking(&seek, &scoped, embedder.as_ref(), &now)?
-            }
-            _ => Vec::new(),
+        let semantic = if w > 0.0 {
+            self.semantic_ranking(&seek, &scoped)?
+        } else {
+            Vec::new()
         };
 
-        let fused = rrf(&keyword, &semantic, w);
-        let rows: Vec<IndexRow> = fused
+        let mut fused = rrf(&keyword, &semantic, w);
+        if let Some(limit) = q.limit {
+            fused.truncate(limit);
+        }
+        let mut by_id: HashMap<String, IndexRow> = keyword_rows
             .into_iter()
-            .filter_map(|id| index::query_one(&self.conn, &id).ok().flatten())
+            .map(|r| (r.id.clone(), r))
             .collect();
+        let mut rows = Vec::with_capacity(fused.len());
+        let now = util::now_rfc3339();
+        for id in fused {
+            match by_id.remove(&id) {
+                Some(row) => rows.push(row),
+                None => rows.extend(index::visible_one(&self.conn, &id, &scoped, &now)?),
+            }
+        }
         self.load_budgeted(rows, q.max_tokens)
     }
 
-    /// The query's semantic lane: the `SEMANTIC_TOP_K` memories nearest the query embedding, honouring
-    /// the structured filter. It consumes a bounded, FILTER-AWARE vector top-k from
-    /// [`Store::vector_candidates`] — the pgvector-ANN seam — so the filter is applied BEFORE the
-    /// top-k, exactly as the old filter-then-cosine path did. (Post-filtering a global top-k would
-    /// drop matching-but-lower-cosine rows.)
-    fn semantic_ranking(
-        &self,
-        text: &str,
-        q: &Query,
-        embedder: &dyn Embedder,
-        _now: &str,
-    ) -> Result<Vec<String>, Error> {
+    /// The query's semantic lane: up to `SEMANTIC_TOP_K` memories nearest the query embedding inside
+    /// the scope, keeping only those at or above the similarity floor (a semantic-only match below
+    /// it is noise, and every distractor costs the agent context). The model is not loaded when the
+    /// store holds no vectors.
+    fn semantic_ranking(&self, text: &str, scope: &Query) -> Result<Vec<String>, Error> {
+        if self.with_vectors(|ix| ix.len())? == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(embedder) = self.embedder() else {
+            return Ok(Vec::new());
+        };
+        let floor = self
+            .config
+            .embedding
+            .min_similarity
+            .map(|f| f as f32)
+            .unwrap_or_else(|| embedder.min_similarity());
         let qvec = embedder
-            .embed_one(text)
+            .embed_query(text)
             .map_err(|e| Error::Db(e.to_string()))?;
-        let ranked = self
-            .vector_candidates(&qvec, SEMANTIC_TOP_K, q)?
+        Ok(self
+            .vector_candidates(&qvec, SEMANTIC_TOP_K, scope)?
             .into_iter()
-            .filter(|(_, score)| *score > 0.0)
+            .filter(|(_, score)| *score > 0.0 && *score >= floor)
             .map(|(id, _)| id)
-            .collect();
-        Ok(ranked)
+            .collect())
     }
 
     fn load_budgeted(
@@ -871,27 +1238,75 @@ impl Store {
             used += cost;
             out.push(memory);
         }
+        self.note_reads(out.iter().map(|m| {
+            (
+                m.frontmatter.id.as_str(),
+                m.frontmatter.owner.as_deref().unwrap_or(""),
+            )
+        }))?;
         Ok(out)
     }
 
-    /// Mark `old_id` superseded and write `new` in its place, recording the lineage.
+    /// Mark `old_id` superseded (with a forward pointer) and write `new` in its place, atomically:
+    /// both rows change in one transaction, so a crash can never leave two active versions or none.
     pub fn supersede(&self, old_id: &str, new: &mut Memory) -> Result<String, Error> {
-        use marrow_memdocs::Status;
         let mut old = self
-            .read(old_id)?
+            .read_visible(old_id)?
+            .filter(|m| m.frontmatter.visibility() == Visibility::Team || self.may_manage(m))
             .ok_or_else(|| Error::NotFound(old_id.to_string()))?;
-        old.frontmatter.status = Status::Superseded;
+        // A revision of shared knowledge stays shared (hiding it would silently take the decision
+        // away from the team), so it is held to the same secret scan as a promotion.
+        if new.frontmatter.visibility.is_none() {
+            new.frontmatter.visibility = old.frontmatter.visibility;
+        }
+        if new.frontmatter.visibility() == Visibility::Team {
+            let found: Vec<&str> = crate::team::scan_secrets(&new.body)
+                .into_iter()
+                .filter(|f| f.blocking)
+                .map(|f| f.kind)
+                .collect();
+            if !found.is_empty() {
+                return Err(Error::Conflict(format!(
+                    "this revision of a team memory looks like it contains secrets ({}); remove them",
+                    found.join(", ")
+                )));
+            }
+        }
         // A revision stays in the same part of the brain unless it explicitly says otherwise, so a
         // superseding memory inherits the old one's area rather than silently becoming unfiled.
         if new.frontmatter.area.is_none() {
             new.frontmatter.area = old.frontmatter.area.clone();
         }
-        self.write(&mut old)?;
         if !new.frontmatter.supersedes.iter().any(|s| s == old_id) {
             new.frontmatter.supersedes.push(old_id.to_string());
         }
+        self.stamp(new)?;
+        self.own(new)?;
+        // An exact restatement of a memory that already exists becomes the successor itself.
+        let retry = self.enforce_unique_active_topic(new, &[old_id])?;
+        let new_id = retry.clone().unwrap_or_else(|| new.frontmatter.id.clone());
+        new.frontmatter.id = new_id.clone();
+
+        old.frontmatter.status = Status::Superseded;
+        old.frontmatter.superseded_by = Some(new_id.clone());
+        old.frontmatter.updated_at = util::now_rfc3339();
+        self.sign(&mut old)?;
+        let mut batch = vec![self.pending(&old)];
+        if retry.is_none() {
+            self.sign(new)?;
+            batch.push(self.pending(new));
+        }
+        self.commit(batch)?;
+
         let actor = new.frontmatter.provenance.written_by.clone();
-        let new_id = self.write(new)?;
+        for m in [&old, &*new] {
+            let summary = format!(
+                "wrote {} '{}'",
+                kind_str(m.frontmatter.kind),
+                m.frontmatter.topic.as_deref().unwrap_or(&m.frontmatter.id)
+            );
+            self.record(NewEvent::new("write", &actor, &summary).memory(&m.frontmatter.id))?;
+        }
         self.record(
             NewEvent::new(
                 "supersede",
@@ -903,15 +1318,28 @@ impl Store {
         Ok(new_id)
     }
 
+    /// Commit already-modified memories in one transaction (used by consolidation).
+    pub(crate) fn rewrite_batch(&self, memories: &mut [Memory]) -> Result<(), Error> {
+        let now = util::now_rfc3339();
+        let mut batch = Vec::with_capacity(memories.len());
+        for m in memories.iter_mut() {
+            m.frontmatter.updated_at = now.clone();
+            validate(m).map_err(Error::Invalid)?;
+            self.sign(m)?;
+            batch.push(self.pending(m));
+        }
+        self.commit(batch)
+    }
+
     /// Every code anchor across all memories that no longer matches the live repo.
     pub fn list_stale(&self, repo_root: &Path) -> Result<Vec<StaleHit>, Error> {
         let mut hits = Vec::new();
         let active = index::query(
             &self.conn,
-            &Query {
-                status: Some(marrow_memdocs::Status::Active),
+            &self.scoped(&Query {
+                status: Some(Status::Active),
                 ..Query::default()
-            },
+            }),
             &util::now_rfc3339(),
         )?;
         for row in active {
@@ -925,16 +1353,11 @@ impl Store {
         self.key.as_ref().map(|k| integrity::verify(memory, k))
     }
 
-    /// Rebuild the index from the markdown files on disk. Returns the count indexed.
+    /// Rebuild the index rows from the markdown files on disk (a recovery tool: SQLite is the source
+    /// of truth for reads). Vectors whose text did not change are reused, not re-embedded. Returns
+    /// the count indexed.
     pub fn reindex(&self) -> Result<usize, Error> {
-        // Recreate the FTS table from scratch so `doctor` also picks up schema/tokenizer
-        // changes (e.g. switching on the porter stemmer) on stores built by older versions.
-        self.conn
-            .execute_batch("DROP TABLE IF EXISTS memories_fts;")
-            .map_err(|e| Error::Db(e.to_string()))?;
-        index::init_schema(&self.conn)?;
-        index::clear(&self.conn)?;
-        let mut count = 0;
+        let mut memories = Vec::new();
         for path in markdown_files(&self.memory_dir()) {
             let Ok(text) = fs::read_to_string(&path) else {
                 continue;
@@ -947,64 +1370,179 @@ impl Store {
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            index::upsert(&self.conn, &self.row_of(&memory, &rel))?;
-            self.embed_memory(&memory)?;
-            count += 1;
+            memories.push((memory, rel));
         }
+        {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            index::clear(&tx)?;
+            for (memory, rel) in &memories {
+                index::upsert(&tx, &row_of(memory, rel)).map_err(|e| conflict_or_db(e, memory))?;
+            }
+            index::prune_vectors(&tx)?;
+            tx.commit()?;
+        }
+        let plans: Vec<(String, VectorPlan)> = memories
+            .iter()
+            .map(|(m, _)| (m.frontmatter.id.clone(), self.plan_vector(m)))
+            .collect();
+        self.apply_vector_plans(plans)?;
         // `clear` wiped the counts with the rest of the derived index; the ledger still has them.
         self.rebuild_recall_counts()?;
-        Ok(count)
+        Ok(memories.len())
     }
 
-    /// Recompute and store embeddings for every memory. Returns the count embedded.
-    pub fn reembed(&self) -> Result<usize, Error> {
-        if self.embedder.is_none() {
-            return Ok(0);
-        }
-        let mut n = 0;
-        for row in self.list()? {
-            if let Some(memory) = self.read(&row.id)? {
-                self.embed_memory(&memory)?;
-                n += 1;
+    fn apply_vector_plans(&self, plans: Vec<(String, VectorPlan)>) -> Result<(), Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (id, plan) in &plans {
+            match plan {
+                VectorPlan::Put(v, src) => {
+                    index::upsert_vector(&tx, id, v, src)?;
+                    index::set_needs_embedding(&tx, id, false)?;
+                }
+                VectorPlan::Keep => index::set_needs_embedding(&tx, id, false)?,
+                VectorPlan::Flag => index::set_needs_embedding(&tx, id, true)?,
+                VectorPlan::Skip => {}
             }
         }
-        Ok(n)
+        tx.commit()?;
+        *self.vectors.borrow_mut() = None;
+        Ok(())
     }
 
-    fn row_of(&self, memory: &Memory, rel: &str) -> IndexRow {
-        let fm = &memory.frontmatter;
-        let tags = if fm.tags.is_empty() {
-            String::new()
-        } else {
-            format!(",{},", fm.tags.join(","))
+    /// Recompute and store embeddings for every memory, whatever their state. Returns the count
+    /// embedded.
+    pub fn reembed(&self) -> Result<usize, Error> {
+        self.embed_where("1 = 1")
+    }
+
+    /// Embed only the memories that need it: never embedded, flagged after a failed embed, or
+    /// embedded in a different vector space (a model change). Returns the count embedded.
+    pub fn embed_pending(&self) -> Result<usize, Error> {
+        let Some(space) = self.embedder().map(|e| e.space()) else {
+            return Ok(0);
         };
-        let expires_at = fm
-            .decay
-            .as_ref()
-            .and_then(|d| d.expires_at.clone())
-            .unwrap_or_default();
-        IndexRow {
-            id: fm.id.clone(),
-            kind: kind_str(fm.kind).into(),
-            status: status_str(fm.status).into(),
-            topic: fm.topic.clone().unwrap_or_default(),
-            area: fm.area.clone().unwrap_or_default(),
-            project_id: fm.scope.project_id.clone(),
-            written_by: fm.provenance.written_by.clone(),
-            model: fm.provenance.model.clone().unwrap_or_default(),
-            confidence: fm.confidence,
-            created_at: fm.created_at.clone(),
-            updated_at: fm.updated_at.clone(),
-            expires_at,
-            tags,
-            path: rel.to_string(),
-            body: memory.body.clone(),
-            doc: to_markdown(memory),
+        let space = space.replace('\'', "''");
+        self.embed_where(&format!(
+            "m.needs_embedding = 1 OR e.id IS NULL OR e.src NOT LIKE '{space}#%'"
+        ))
+    }
+
+    /// How many memories lack a current embedding (flagged after a failed embed, or never embedded
+    /// while a backend is configured). The doctor's "semantic coverage" number.
+    pub fn needs_embedding_count(&self) -> Result<usize, Error> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memories m LEFT JOIN embeddings e ON e.id = m.id
+             WHERE m.needs_embedding = 1 OR e.id IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    fn embed_where(&self, predicate: &str) -> Result<usize, Error> {
+        let Some(embedder) = self.embedder() else {
+            return Ok(0);
+        };
+        let ids: Vec<String> = {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT m.id FROM memories m LEFT JOIN embeddings e ON e.id = m.id WHERE {predicate}"
+            ))?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let space = embedder.space();
+        let mut done = 0;
+        for chunk in ids.chunks(32) {
+            let mut texts = Vec::with_capacity(chunk.len());
+            let mut keep = Vec::with_capacity(chunk.len());
+            for id in chunk {
+                if let Some(m) = self.read_any(id)? {
+                    texts.push(embed_text(&m));
+                    keep.push(id.clone());
+                }
+            }
+            let plans: Vec<(String, VectorPlan)> = match embedder.embed_passages(&texts) {
+                Ok(vecs) if vecs.len() == texts.len() => {
+                    done += vecs.len();
+                    keep.into_iter()
+                        .zip(vecs)
+                        .zip(&texts)
+                        .map(|((id, v), t)| (id, VectorPlan::Put(v, vector_src(&space, t))))
+                        .collect()
+                }
+                Ok(_) | Err(_) => {
+                    *self.embed_error.borrow_mut() =
+                        Some("embedding backend failed during re-embed".into());
+                    keep.into_iter().map(|id| (id, VectorPlan::Flag)).collect()
+                }
+            };
+            self.apply_vector_plans(plans)?;
         }
+        Ok(done)
     }
 }
 
-/// Write `text` to `path` atomically (temp file in the same dir, then rename).
+/// Whether a configured provider is compiled into this binary.
+fn provider_compiled(provider: &str) -> bool {
+    match provider {
+        "hash" => true,
+        "fastembed" => cfg!(feature = "embed-fastembed"),
+        "http" => cfg!(feature = "embed-http"),
+        _ => false,
+    }
+}
+
+/// The flattened, indexable row for a memory exported at `rel`.
+fn row_of(memory: &Memory, rel: &str) -> IndexRow {
+    let fm = &memory.frontmatter;
+    let tags = if fm.tags.is_empty() {
+        String::new()
+    } else {
+        format!(",{},", fm.tags.join(","))
+    };
+    let expires_at = fm
+        .decay
+        .as_ref()
+        .and_then(|d| d.expires_at.clone())
+        .unwrap_or_default();
+    IndexRow {
+        id: fm.id.clone(),
+        kind: kind_str(fm.kind).into(),
+        status: status_str(fm.status).into(),
+        topic: fm.topic.clone().unwrap_or_default(),
+        area: fm.area.clone().unwrap_or_default(),
+        project_id: fm.scope.project_id.clone(),
+        written_by: fm.provenance.written_by.clone(),
+        model: fm.provenance.model.clone().unwrap_or_default(),
+        confidence: fm.confidence,
+        created_at: fm.created_at.clone(),
+        updated_at: fm.updated_at.clone(),
+        expires_at,
+        valid_to: fm.valid_to.clone().unwrap_or_default(),
+        tags,
+        path: rel.to_string(),
+        body: memory.body.clone(),
+        questions: fm.questions.join("\n"),
+        aliases: fm.aliases.join("\n"),
+        doc: to_markdown(memory),
+        owner: fm.owner.clone().unwrap_or_default(),
+        visibility: match fm.visibility() {
+            Visibility::Private => "private".into(),
+            Visibility::Team => "team".into(),
+        },
+        grants: fm
+            .grants
+            .iter()
+            .map(|g| {
+                (
+                    g.principal.clone(),
+                    g.expires_at.clone().unwrap_or_default(),
+                )
+            })
+            .collect(),
+    }
+}
+
 /// Upper bound on semantic candidates fed into fusion, so a `w=1` search never returns the
 /// whole store.
 const SEMANTIC_TOP_K: usize = 64;
@@ -1035,7 +1573,7 @@ pub(crate) struct BoundedStats {
     pub topic_queries: usize,
     /// Distinct tag stars queried (memoised — one query per tag, not per node).
     pub tag_queries: usize,
-    /// Whole active-vector-set loads. Must stay `<= 1` per recall — the local ANN seam is read once.
+    /// Vector-set accesses per recall. Always 1: the in-process index serves every lookup.
     pub full_vector_loads: usize,
     /// `keyword_candidates` (FTS) invocations issued while assembling the corpus.
     pub keyword_candidate_calls: usize,
@@ -1046,39 +1584,42 @@ pub(crate) struct BoundedStats {
 pub(crate) struct BoundedCorpus {
     pub rows: Vec<IndexRow>,
     pub vectors: HashMap<String, Vec<f32>>,
-    /// Tags that are global hubs (more than the recall fan-out of members store-wide). Passed to
+    /// Tags that are global hubs (more than the recall fan-out of members in scope). Passed to
     /// [`EdgeCorpus`] so a hub tag whose members only partially enter the bounded corpus does not
     /// present as a small, non-hub tag and emit edges the full scan suppresses.
+    ///
+    /// [`EdgeCorpus`]: crate::edge::EdgeCorpus
     pub hub_tags: std::collections::HashSet<String>,
     /// Build instrumentation, read only by the bounds test.
     #[allow(dead_code)]
     pub stats: BoundedStats,
 }
 
-/// Per-recall neighbourhood loader. It amortises the bounded corpus build across the many nodes the
-/// spread touches: the active vector set is loaded once, every topic/tag star is memoised the first
-/// time it is asked for, and global hub tags are recorded as they are discovered. A dense store
-/// therefore costs one vector load plus one index query per DISTINCT topic/tag — not one per node —
-/// while every lookup stays a bounded index read (the FTS/pgvector seam), never a whole-store scan.
+/// Per-recall neighbourhood loader. Every topic/tag star is memoised the first time it is asked
+/// for and global hub tags are recorded as they are discovered, so a dense store costs one index
+/// query per DISTINCT topic/tag — not one per node. Every lookup is restricted to `scope`.
 struct Neighborhood<'a> {
     store: &'a Store,
     now: String,
-    /// Every active memory's embedding, loaded once (empty when the store has no vectors).
-    vectors: Vec<(String, Vec<f32>)>,
+    scope: Query,
     topic_star: HashMap<String, Vec<IndexRow>>,
     /// `None` marks a global hub tag: its star is never pulled and its edges are suppressed.
     tag_star: HashMap<String, Option<Vec<IndexRow>>>,
     hub_tags: std::collections::HashSet<String>,
     stats: BoundedStats,
+    /// The viewer filter for the vector lanes; the SQL lanes carry it in `scope`.
+    access: Access,
 }
 
 impl<'a> Neighborhood<'a> {
-    fn new(store: &'a Store) -> Result<Self, Error> {
-        let vectors = store.vectors()?; // the single whole-active-vector load per recall
+    fn new(store: &'a Store, scope: Query) -> Result<Self, Error> {
+        let now = util::now_rfc3339();
+        let access = Access::resolve(store, &scope, &now)?;
         Ok(Self {
             store,
-            now: util::now_rfc3339(),
-            vectors,
+            now,
+            access,
+            scope,
             topic_star: HashMap::new(),
             tag_star: HashMap::new(),
             hub_tags: std::collections::HashSet::new(),
@@ -1089,24 +1630,24 @@ impl<'a> Neighborhood<'a> {
         })
     }
 
-    /// Top-k active ids nearest `qvec` over the once-loaded vector set — the base vector lane.
-    fn query_vector_candidates(&self, qvec: &[f32], top_k: usize) -> Vec<String> {
-        let mut scored: Vec<(&str, f32)> = self
-            .vectors
-            .iter()
-            .map(|(id, v)| (id.as_str(), cosine(qvec, v)))
-            .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored
-            .into_iter()
-            .take(top_k)
-            .map(|(id, _)| id.to_string())
-            .collect()
+    fn in_scope(&self, row: &IndexRow) -> bool {
+        let meta = VecMeta::of(row);
+        meta.matches(&self.scope, &self.now) && self.access.sees(&row.id, &meta)
+    }
+
+    /// One row by id, only if the viewer may see it.
+    fn row(&self, id: &str) -> Result<Option<IndexRow>, Error> {
+        Ok(index::visible_one(
+            &self.store.conn,
+            id,
+            &self.scope,
+            &self.now,
+        )?)
     }
 
     /// Add `id`'s edge-neighbourhood — full topic star, non-hub tag stars, ref targets, top-k semantic
     /// neighbours — into `selected`, pushing any newly-seen ids onto `next`. These are exactly the
-    /// rows [`EdgeCorpus::edges_from`] draws `id`'s edges from, so the assembled corpus reproduces the
+    /// rows `EdgeCorpus::edges_from` draws `id`'s edges from, so the assembled corpus reproduces the
     /// full-scan edges for `id`.
     fn expand(
         &mut self,
@@ -1114,7 +1655,7 @@ impl<'a> Neighborhood<'a> {
         selected: &mut std::collections::BTreeMap<String, IndexRow>,
         next: &mut Vec<String>,
     ) -> Result<(), Error> {
-        let Some(node) = index::query_one(&self.store.conn, id)? else {
+        let Some(node) = self.row(id)? else {
             return Ok(());
         };
         if node.status != "active" {
@@ -1144,15 +1685,27 @@ impl<'a> Neighborhood<'a> {
             }
         }
 
-        for target in self.semantic_neighbors(id) {
+        for target in self.semantic_neighbors(id)? {
             if let std::collections::btree_map::Entry::Vacant(entry) = selected.entry(target) {
-                if let Some(row) = index::query_one(&self.store.conn, entry.key())? {
+                if let Some(row) = self.row(entry.key())? {
                     next.push(entry.key().clone());
                     entry.insert(row);
                 }
             }
         }
         Ok(())
+    }
+
+    /// The scope with an extra exact filter, for star queries.
+    fn scoped(&self, topic: Option<&str>, tag: Option<&str>, limit: usize) -> Query {
+        Query {
+            topic: topic.map(String::from),
+            tag: tag.map(String::from),
+            status: Some(Status::Active),
+            limit: Some(limit),
+            max_tokens: None,
+            ..self.scope.clone()
+        }
     }
 
     /// Memoise `topic`'s full active-member star (capped so one super-topic can't pull an unbounded
@@ -1162,31 +1715,21 @@ impl<'a> Neighborhood<'a> {
             return Ok(());
         }
         self.stats.topic_queries += 1;
-        let q = Query {
-            topic: Some(topic.to_string()),
-            status: Some(Status::Active),
-            limit: Some(NEIGHBOR_TOPIC_CAP),
-            ..Query::default()
-        };
+        let q = self.scoped(Some(topic), None, NEIGHBOR_TOPIC_CAP);
         let rows = index::query(&self.store.conn, &q, &self.now)?;
         self.topic_star.insert(topic.to_string(), rows);
         Ok(())
     }
 
-    /// Memoise `tag`'s member star, or record it as a global hub (`None`) when it exceeds the recall
-    /// fan-out — the same gate `edges_from` applies, but on GLOBAL membership.
+    /// Memoise `tag`'s member star, or record it as a hub (`None`) when it exceeds the recall
+    /// fan-out — the same gate `edges_from` applies, but on membership across the whole scope.
     fn ensure_tag(&mut self, tag: &str) -> Result<(), Error> {
         if self.tag_star.contains_key(tag) {
             return Ok(());
         }
         self.stats.tag_queries += 1;
-        let q = Query {
-            tag: Some(tag.to_string()),
-            status: Some(Status::Active),
-            // One past the fan-out is enough to tell a normal tag from a hub tag.
-            limit: Some(crate::edge::RECALL_TAG_FANOUT + 1),
-            ..Query::default()
-        };
+        // One past the fan-out is enough to tell a normal tag from a hub tag.
+        let q = self.scoped(None, Some(tag), crate::edge::RECALL_TAG_FANOUT + 1);
         let members = index::query(&self.store.conn, &q, &self.now)?;
         let entry = if members.len() > crate::edge::RECALL_TAG_FANOUT {
             self.hub_tags.insert(tag.to_string());
@@ -1198,48 +1741,40 @@ impl<'a> Neighborhood<'a> {
         Ok(())
     }
 
-    /// Resolve a `[[…]]` reference the way [`EdgeCorpus::resolve_ref`] does: an exact id first, then
-    /// the first active memory carrying that topic.
+    /// Resolve a `[[…]]` reference the way `EdgeCorpus::resolve_ref` does: an exact id first, then
+    /// the first active memory carrying that topic. A target outside the scope does not resolve.
     fn resolve_ref(&self, value: &str) -> Result<Option<IndexRow>, Error> {
-        if let Some(row) = index::query_one(&self.store.conn, value)? {
-            return Ok(Some(row));
+        if let Some(row) = self.row(value)? {
+            return Ok(self.in_scope(&row).then_some(row));
         }
-        let q = Query {
-            topic: Some(value.to_string()),
-            status: Some(Status::Active),
-            limit: Some(1),
-            ..Query::default()
-        };
+        let q = self.scoped(Some(value), None, 1);
         Ok(index::query(&self.store.conn, &q, &self.now)?
             .into_iter()
             .next())
     }
 
-    /// `id`'s top-k semantic neighbour ids over the once-loaded vector set, selected byte-for-byte the
-    /// way [`EdgeCorpus`] does (cosine `>= SEMANTIC_MIN_SIM`, id tiebreak, `RECALL_SEMANTIC_TOP_K`), so
-    /// pulling them guarantees the corpus reconstructs `id`'s true semantic edges.
-    fn semantic_neighbors(&self, id: &str) -> Vec<String> {
-        let Some(source) = self
-            .vectors
-            .iter()
-            .find(|(vid, _)| vid == id)
-            .map(|(_, v)| v)
-        else {
-            return Vec::new();
+    /// `id`'s top-k in-scope semantic neighbour ids (cosine `>= SEMANTIC_MIN_SIM`, id tiebreak,
+    /// `RECALL_SEMANTIC_TOP_K`), selected the way `EdgeCorpus` does, so pulling them guarantees the
+    /// corpus reconstructs `id`'s true semantic edges.
+    fn semantic_neighbors(&self, id: &str) -> Result<Vec<String>, Error> {
+        let scope = Query {
+            status: Some(Status::Active),
+            ..self.scope.clone()
         };
-        let mut scored: Vec<(&str, f32)> = self
-            .vectors
-            .iter()
-            .filter(|(vid, v)| vid != id && v.len() == source.len())
-            .map(|(vid, v)| (vid.as_str(), cosine(source, v)))
-            .filter(|(_, sim)| *sim >= crate::edge::SEMANTIC_MIN_SIM)
-            .collect();
-        scored.sort_by(|(a_id, a), (b_id, b)| b.total_cmp(a).then_with(|| a_id.cmp(b_id)));
-        scored
+        let now = &self.now;
+        let access = &self.access;
+        self.store.with_vectors(|ix| {
+            let Some(source) = ix.get(id) else {
+                return Vec::new();
+            };
+            ix.top_k(source, crate::edge::RECALL_SEMANTIC_TOP_K, |vid, m| {
+                vid != id && m.matches(&scope, now) && access.sees(vid, m)
+            })
             .into_iter()
-            .take(crate::edge::RECALL_SEMANTIC_TOP_K)
-            .map(|(id, _)| id.to_string())
+            .filter(|(_, sim)| *sim >= crate::edge::SEMANTIC_MIN_SIM)
+            .map(|(id, _)| id)
             .collect()
+        })
     }
 }
 
@@ -1257,30 +1792,49 @@ fn add_rows(
     }
 }
 
-/// The text embedded for a memory: its topic and body.
+/// The text embedded for a memory: its retrieval keys (topic, aliases, questions) and body. The
+/// keys widen what a query can match; the body itself is stored and returned verbatim.
 fn embed_text(memory: &Memory) -> String {
-    format!(
-        "{}\n{}",
-        memory.frontmatter.topic.clone().unwrap_or_default(),
-        memory.body
-    )
+    let fm = &memory.frontmatter;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(topic) = fm.topic.as_deref().filter(|t| !t.is_empty()) {
+        parts.push(topic.to_string());
+    }
+    if !fm.aliases.is_empty() {
+        parts.push(fm.aliases.join(", "));
+    }
+    parts.extend(fm.questions.iter().cloned());
+    parts.push(memory.body.clone());
+    parts.join("\n")
 }
 
-/// Construct the embedder named by config, if its backend is available.
-fn build_embedder(config: &Config) -> Option<Box<dyn Embedder>> {
+/// Fingerprint of an embedded text in a vector space: `<space>#<sha256 prefix>`.
+fn vector_src(space: &str, text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    format!("{space}#{}", hex::encode(&digest[..16]))
+}
+
+/// Construct the embedder named by config, if its backend is compiled in.
+fn build_embedder(config: &Config) -> EmbedSlot {
     match config.embedding.provider.as_str() {
-        "hash" => Some(Box::new(HashEmbedder::new(config.embedding.dim))),
+        "hash" => EmbedSlot::Ready(Box::new(HashEmbedder::new(config.embedding.dim))),
         #[cfg(feature = "embed-http")]
-        "http" => Some(Box::new(crate::embed_http::HttpEmbedder::from_config(
+        "http" => EmbedSlot::Ready(Box::new(crate::embed_http::HttpEmbedder::from_config(
             &config.embedding,
         ))),
         #[cfg(feature = "embed-fastembed")]
-        "fastembed" => crate::embed_fastembed::FastEmbedder::from_config(&config.embedding)
-            .map(|e| Box::new(e) as Box<dyn Embedder>),
-        _ => None,
+        "fastembed" => match crate::embed_fastembed::FastEmbedder::from_config(&config.embedding) {
+            Ok(e) => EmbedSlot::Ready(Box::new(e)),
+            Err(reason) => EmbedSlot::Failed(reason),
+        },
+        _ => EmbedSlot::Off,
     }
 }
 
+/// Write `text` to `path` crash-safely: temp file in the same dir, fsync, rename over the target.
+/// A reader never sees a torn file. The directory is not fsynced: this file is an export of a row
+/// SQLite already committed, so losing only the rename to an OS crash costs nothing a re-export
+/// (or the row itself) cannot restore, and skipping it halves the cost of a write on macOS.
 fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_file_name(format!(
         ".{}.tmp",
@@ -1288,7 +1842,11 @@ fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
             .and_then(|n| n.to_str())
             .unwrap_or("memory")
     ));
-    fs::write(&tmp, text)?;
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
     fs::rename(&tmp, path)
 }
 
@@ -1356,6 +1914,7 @@ mod tests {
                 created_at: String::new(),
                 updated_at: String::new(),
                 hmac: None,
+                ..Default::default()
             },
             body: "We use JWT for sessions.\n\nRotated every 24h.\n".into(),
         }

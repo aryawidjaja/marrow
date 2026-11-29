@@ -7,10 +7,14 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use marrow_daemon::client;
+use marrow_daemon::protocol::{Priority, Request, Response, SendRequest};
+use marrow_mcp::messaging;
 use marrow_memdocs::{Frontmatter, Memory, MemoryKind, Provenance, Scope, Status};
 use marrow_store::{knowledge_docs, ClaimScope, Query, Store};
 use serde_json::json;
 
+mod codex_hooks;
 mod setup;
 
 /// Marrow: a markdown-native memory store for AI agents.
@@ -62,8 +66,11 @@ pub enum Cmd {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Verify the audit chain is intact.
-    Audit,
+    /// Verify the audit chain is intact; `audit reads` lists who read your memories.
+    Audit {
+        #[command(subcommand)]
+        what: Option<AuditCmd>,
+    },
     /// Append an agent-authored event (observation, correction, note) to the ledger.
     Log {
         /// Event kind, e.g. "observe" or "correct".
@@ -95,7 +102,7 @@ pub enum Cmd {
         by: String,
         /// Also return the memories connected to the matches, found by following links, shared
         /// topics and related meaning outward. 0 turns it off.
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, default_value_t = 3)]
         connect: usize,
     },
     /// Show a memory's provenance: who wrote it, its lineage, and how it's been used.
@@ -176,11 +183,17 @@ pub enum Cmd {
     Ingest,
     /// Update marrow to the latest version (detects brew/cargo/curl) and refresh hooks + MCP.
     Upgrade,
-    /// Show what other sessions have done since this session last checked (powers the hive-mind
-    /// awareness hook). Prints nothing when no other session is active.
+    /// Turn-boundary hook: messages for this session that were not pushed to it (each shown once),
+    /// then what other sessions are doing. Prints nothing when there is nothing new.
     Watch {
         #[arg(long, default_value = "cli")]
         session: String,
+        /// Read the hook payload (session_id) from stdin and print hook JSON (Claude Code, Codex).
+        #[arg(long)]
+        stdin: bool,
+        /// The agent product running this hook: claude-code, codex, opencode, cursor.
+        #[arg(long, default_value = "claude-code")]
+        vendor: String,
     },
     /// Choose the search backend: `none`/`hash` (keyword, default) or `fastembed`/`http`
     /// (semantic). Semantic needs a binary built with the matching feature.
@@ -200,31 +213,216 @@ pub enum Cmd {
     /// teammates. Every other project stays local and private. Machines using the same gateway +
     /// space + token share one brain. Nothing local is deleted. Spinal Cloud
     /// (https://spinal.cloud), the managed host built on Marrow, is one such gateway; you can also
-    /// run your own.
+    /// run your own. `share queue|approve|reject` decide which private memories become
+    /// team-visible.
+    #[command(args_conflicts_with_subcommands = true)]
     Share {
+        #[command(subcommand)]
+        action: Option<ShareCmd>,
         /// Gateway base URL, e.g. https://team.fly.dev.
         #[arg(long)]
-        gateway: String,
+        gateway: Option<String>,
         /// The space (shared-brain key) on the gateway. Same name on every machine = same brain.
         #[arg(long)]
-        space: String,
+        space: Option<String>,
         /// Bearer token / API key for the gateway.
         #[arg(long)]
         token: Option<String>,
     },
     /// Stop sharing this project — make it local and private again. Nothing is deleted.
     Unshare,
+    /// Let a principal read one memory, or every memory of yours in a topic or area.
+    Grant {
+        /// e.g. `ed25519:1a2b…` or a server token name.
+        principal: String,
+        #[command(flatten)]
+        target: GrantArgs,
+        /// Stop applying after this long, e.g. 30d, 12h.
+        #[arg(long)]
+        expires: Option<String>,
+    },
+    /// Withdraw a grant.
+    Revoke {
+        principal: String,
+        #[command(flatten)]
+        target: GrantArgs,
+    },
     /// The project's feature areas and how many memories each holds — the table of contents.
     Areas,
     /// Read the agent channel: the rooms your agents are talking in, and what was said.
     Inbox {
-        /// Who you are. Messages addressed to this name (or to "all") are yours.
-        #[arg(long, default_value = "all")]
-        me: String,
         /// Read one room in full instead of listing them.
-        #[arg(long)]
-        thread: Option<String>,
+        #[arg(long, alias = "thread")]
+        room: Option<String>,
+        /// Ledger fallback only (no daemon): messages addressed to this name are yours.
+        #[arg(long, default_value = "all", hide = true)]
+        me: String,
     },
+    /// Message the agents live in this project, as a person. A person's message wakes them and
+    /// resets the loop guard (reopens a closed room, refills a paused one).
+    Send {
+        body: String,
+        /// Recipient label or session id (repeatable), or `all`. See `marrow who`.
+        #[arg(long = "to")]
+        to: Vec<String>,
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long)]
+        topic: Option<String>,
+        /// No reply expected: recorded, wakes nobody.
+        #[arg(long)]
+        fyi: bool,
+        /// Deliver at each recipient's next turn instead of waking it now.
+        #[arg(long)]
+        later: bool,
+    },
+    /// Rooms in this project, most recent first.
+    Rooms,
+    /// Agent sessions live in this project right now.
+    Who,
+    /// Register or forget the calling agent session with marrowd (used by hooks).
+    Session {
+        #[command(subcommand)]
+        cmd: SessionCmd,
+    },
+    /// The local messaging daemon.
+    Daemon {
+        #[command(subcommand)]
+        cmd: DaemonCmd,
+    },
+    /// A cited handover brief for this project: open threads, recent decisions and why, landmines,
+    /// who knows what, and where to start. Deterministic (no LLM), built from the store, the
+    /// ledger, marrowd and git; with --to it holds only what that person may see.
+    Handover {
+        /// The recipient's principal; the brief is filtered to what they may read.
+        #[arg(long)]
+        to: Option<String>,
+        /// How far back decisions, landmines and activity reach, e.g. 90d.
+        #[arg(long, default_value = "90d")]
+        since: String,
+        /// Write the brief to this file instead of printing it.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// The project's policies, readable by everyone (.marrow/policy.toml).
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
+    },
+    /// Apply the departure policy to someone leaving: a dry run unless --apply. Needs legal
+    /// review before use in EU workplaces.
+    ///
+    /// The policy lives in .marrow/policy.toml under [departure].
+    /// team_memories = "keep" (default) | "transfer:<principal>": ownership of the leaver's
+    /// team-visible memories moves to the successor. Nobody re-signs as the successor: the original
+    /// signer stays, and each transfer is a signed `transfer` event in the audit ledger.
+    /// private_memories = "stay-private" (default) | "expire:<days>": private memories are NEVER
+    /// exposed by a departure; at most they are given an expiry.
+    ///
+    /// Legal: have an employment lawyer review this policy before using it in EU workplaces (works
+    /// councils, e.g. BetrVG §87, and the GDPR apply).
+    #[command(verbatim_doc_comment)]
+    Departure {
+        /// The leaver's principal.
+        principal: String,
+        /// Do it (otherwise only show what would happen).
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyCmd {
+    /// Print the policy in force (defaults when there is no policy file).
+    Show,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCmd {
+    /// Register (or refresh) the agent that runs this command. Idempotent.
+    Register {
+        /// claude-code | codex | opencode | cursor | gemini
+        #[arg(long, default_value = "claude-code")]
+        vendor: String,
+        /// The vendor's session/thread id.
+        #[arg(long)]
+        external_id: Option<String>,
+        /// Read the hook payload from stdin (`session_id` becomes the external id).
+        #[arg(long)]
+        stdin: bool,
+        /// Your role in the label, e.g. `headmaster` (label: vendor-model-name-project).
+        #[arg(long)]
+        name: Option<String>,
+        /// Your model in the label, e.g. `opus-5.5`.
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Forget a session (default: the calling one).
+    Unregister {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, default_value = "claude-code")]
+        vendor: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCmd {
+    /// Is marrowd running, and what does it hold?
+    Status,
+    /// Stop marrowd (it restarts on demand).
+    Stop,
+    /// Un-pause a room the loop guard halted. People only: agents can never do this.
+    Resume { room: String },
+}
+
+/// Deciding which nominated memories become team-visible. Only a human runs these.
+#[derive(Debug, Subcommand)]
+pub enum ShareCmd {
+    /// Memories nominated for the team, with what the secret scan found.
+    Queue,
+    /// Make a memory team-visible. Refused while it looks like it holds a secret, unless --force.
+    Approve {
+        id: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Drop a nomination; the memory stays private.
+    Reject { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditCmd {
+    /// Reads of your memories by other people, newest first.
+    Reads {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+/// What a grant covers: exactly one of a memory, a topic, or an area.
+#[derive(Debug, clap::Args)]
+#[group(required = true, multiple = false)]
+pub struct GrantArgs {
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long)]
+    topic: Option<String>,
+    #[arg(long)]
+    area: Option<String>,
+}
+
+impl GrantArgs {
+    fn target(self) -> marrow_store::GrantTarget {
+        use marrow_store::GrantTarget;
+        match (self.id, self.topic, self.area) {
+            (Some(id), _, _) => GrantTarget::Id(id),
+            (_, Some(topic), _) => GrantTarget::Topic(topic),
+            (_, _, Some(area)) => GrantTarget::Area(area),
+            // clap's required group guarantees one of the three.
+            _ => GrantTarget::Area(String::new()),
+        }
+    }
 }
 
 /// Subcommands for the cross-project hub.
@@ -403,6 +601,7 @@ impl FilterArgs {
             limit: self.limit,
             exclude_expired: !self.include_expired,
             hybrid_weight: self.weight,
+            viewer: None,
         }
     }
 }
@@ -540,6 +739,9 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             let n = store.reindex().map_err(|e| e.to_string())?;
             let embedded = store.reembed().map_err(|e| e.to_string())?;
             writeln!(out, "Reindexed {n} mem(s); embedded {embedded}").ok();
+            if let Some(warning) = setup::marrowd_missing() {
+                writeln!(out, "{warning}").ok();
+            }
             Ok(())
         }
         Cmd::Status => {
@@ -632,7 +834,29 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             writeln!(out, "{} event(s)", events.len()).ok();
             Ok(())
         }
-        Cmd::Audit => {
+        Cmd::Audit {
+            what: Some(AuditCmd::Reads { limit }),
+        } => {
+            let store = open(&cli.root)?;
+            let reads = store.reads(limit).map_err(|e| e.to_string())?;
+            if reads.is_empty() {
+                writeln!(out, "no one else has read your memories").ok();
+            }
+            for r in reads {
+                writeln!(
+                    out,
+                    "{} {} read {} {} via {}",
+                    r.ts,
+                    r.viewer,
+                    r.memory_id,
+                    if r.topic.is_empty() { "-" } else { &r.topic },
+                    r.via
+                )
+                .ok();
+            }
+            Ok(())
+        }
+        Cmd::Audit { what: None } => {
             let store = open(&cli.root)?;
             if let Err(seq) = store.verify_log() {
                 return Err(format!("audit chain broken at seq {seq}"));
@@ -920,65 +1144,13 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             let brief = store
                 .bootstrap(&goal, &project, &by, max_tokens)
                 .map_err(|e| e.to_string())?;
-            writeln!(out, "goal: {}", brief.goal).ok();
-            let areas = store.areas().unwrap_or_default();
-            let filed: Vec<String> = areas
-                .iter()
-                .filter(|(a, _)| !a.is_empty())
-                .map(|(a, n)| format!("{a} {n}"))
-                .collect();
-            if !filed.is_empty() {
-                writeln!(out, "areas: {}", filed.join(" · ")).ok();
-            }
-            writeln!(out, "active claims ({}):", brief.active_claims.len()).ok();
-            for c in &brief.active_claims {
-                writeln!(out, "  {} — {} [{}]", c.id, c.intent, c.session_id).ok();
-            }
-            writeln!(out, "recent decisions ({}):", brief.recent_decisions.len()).ok();
-            for m in &brief.recent_decisions {
-                writeln!(out, "  {} — {}", m.frontmatter.id, snippet(&m.body, 220)).ok();
-            }
-            writeln!(out, "relevant memories ({}):", brief.relevant.len()).ok();
-            for m in &brief.relevant {
-                writeln!(out, "  {} — {}", m.frontmatter.id, first_line(&m.body)).ok();
-            }
-            // A memory whose code has changed may now be lying. Say so before the agent relies on it.
-            let stale = store.list_stale(&cli.root).unwrap_or_default();
-            if !stale.is_empty() {
-                writeln!(
-                    out,
-                    "stale ({}): these memories cite code that has since CHANGED — verify them before relying on them, and mem_supersede any that are now wrong:",
-                    stale.len()
-                )
-                .ok();
-                for h in stale.iter().take(5) {
-                    let what = match &h.relocated_to {
-                        Some(to) => format!("moved to {to}"),
-                        None => "code changed".to_string(),
-                    };
-                    writeln!(
-                        out,
-                        "  {} — {} ({}) [{}]",
-                        h.memory_id, h.symbol, h.file_path, what
-                    )
-                    .ok();
-                }
-            }
-            if brief.suggest_ingest {
-                let n = knowledge_docs(&cli.root).len();
-                writeln!(
-                    out,
-                    "onboarding: this repo has {n} knowledge doc(s) but no memory yet — run `marrow ingest` to seed the brain so future sessions start warm."
-                )
-                .ok();
-            }
-            if brief.suggest_consolidate {
-                writeln!(
-                    out,
-                    "maintenance: many new memories since the last cleanup. `marrow consolidate` reports duplicates; add `--apply` to merge them (it only merges true duplicates, never merely-similar notes)."
-                )
-                .ok();
-            }
+            // The same capped manifest `mem_bootstrap` returns: a map of the brain, no bodies.
+            write!(
+                out,
+                "{}",
+                marrow_mcp::tools::manifest(&store, &cli.root, &brief)
+            )
+            .ok();
             Ok(())
         }
         Cmd::Progress {
@@ -1010,7 +1182,12 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             write!(out, "{}", ingest_report(&docs)).ok();
             Ok(())
         }
-        Cmd::Inbox { me, thread } => {
+        Cmd::Inbox { room, me } => {
+            if let Some(text) = daemon_inbox(&cli.root, room.as_deref()) {
+                write!(out, "{text}").ok();
+                return Ok(());
+            }
+            let thread = room;
             let store = if marrow_store::Hub::active() {
                 marrow_store::Hub::open()
                     .and_then(|h| h.core())
@@ -1050,11 +1227,146 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             }
             Ok(())
         }
-        Cmd::Watch { session } => {
-            let store = open(&cli.root)?;
-            write!(out, "{}", watch_report(&store, &session)?).ok();
+        Cmd::Watch {
+            session,
+            stdin,
+            vendor,
+        } => {
+            let session = if stdin {
+                hook_payload()["session_id"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or(session)
+            } else {
+                session
+            };
+            let ext = (session != "cli").then(|| session.clone());
+            let project = messaging::project_key(&cli.root);
+            let mut text = messaging::turn_notice(&project, messaging::vendor_from(&vendor), ext)
+                .unwrap_or_default();
+            if let Ok(store) = Store::open(&cli.root) {
+                text.push_str(&watch_report(&store, &session)?);
+            }
+            if stdin && !text.is_empty() {
+                let j = json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}});
+                writeln!(out, "{j}").ok();
+            } else {
+                write!(out, "{text}").ok();
+            }
             Ok(())
         }
+        Cmd::Send {
+            body,
+            to,
+            room,
+            topic,
+            fyi,
+            later,
+        } => {
+            let project = messaging::project_key(&cli.root);
+            let from = if at_terminal() {
+                "human".to_string()
+            } else {
+                // No terminal: an agent's tool shell. It speaks as an ordinary session, so the
+                // loop guard applies in full.
+                client::ensure_running()?;
+                messaging::session(
+                    &project,
+                    marrow_daemon::protocol::Vendor::Other,
+                    None,
+                    marrow_daemon::protocol::WakeAddress::HookOnly,
+                    false,
+                )
+                .map_err(messaging::Fail::message)?
+                .session
+            };
+            let req = Request::Send(SendRequest {
+                from,
+                project,
+                to,
+                room,
+                topic,
+                body,
+                in_reply_to: None,
+                expects_reply: !fyi,
+                priority: if later {
+                    Priority::Later
+                } else {
+                    Priority::Now
+                },
+                close: false,
+            });
+            match messaging::rpc_ensure(req).map_err(messaging::Fail::message)? {
+                Response::Sent(r) => writeln!(out, "{}", messaging::receipt(&r)).ok(),
+                r => return Err(format!("unexpected daemon reply: {r:?}")),
+            };
+            Ok(())
+        }
+        Cmd::Rooms => {
+            let req = Request::Rooms {
+                session: None,
+                project: messaging::project_key(&cli.root),
+                limit: Some(50),
+            };
+            match messaging::rpc_ensure(req).map_err(messaging::Fail::message)? {
+                Response::Rooms(r) => write!(out, "{}", messaging::render_rooms(&r)).ok(),
+                r => return Err(format!("unexpected daemon reply: {r:?}")),
+            };
+            Ok(())
+        }
+        Cmd::Who => {
+            let req = Request::Presence {
+                project: messaging::project_key(&cli.root),
+            };
+            match messaging::rpc_ensure(req).map_err(messaging::Fail::message)? {
+                Response::Sessions(v) => write!(out, "{}", messaging::render_who(&v, None)).ok(),
+                r => return Err(format!("unexpected daemon reply: {r:?}")),
+            };
+            Ok(())
+        }
+        Cmd::Session { cmd } => session_cmd(&cli.root, cmd, out),
+        Cmd::Daemon { cmd } => daemon_cmd(cmd, out),
+        Cmd::Handover {
+            to,
+            since,
+            out: file,
+        } => {
+            let store = open(&cli.root)?;
+            let secs = marrow_store::util::parse_duration_secs(&since)
+                .ok_or_else(|| format!("bad --since '{since}'; use e.g. 90d"))?;
+            let brief = marrow_mcp::handover::brief(&store, &cli.root, to.as_deref(), secs)?;
+            match file {
+                Some(path) => {
+                    write_atomic(&path, &brief).map_err(|e| format!("{}: {e}", path.display()))?;
+                    writeln!(out, "wrote the handover brief to {}", path.display()).ok();
+                }
+                None => {
+                    write!(out, "{brief}").ok();
+                }
+            }
+            Ok(())
+        }
+        Cmd::Policy {
+            cmd: PolicyCmd::Show,
+        } => {
+            let store = open(&cli.root)?;
+            let path = marrow_store::handover::policy_path(store.root());
+            let policy =
+                marrow_store::DeparturePolicy::load(store.root()).map_err(|e| e.to_string())?;
+            let source = if path.exists() {
+                path.display().to_string()
+            } else {
+                format!("defaults; no {} yet", path.display())
+            };
+            writeln!(out, "# departure policy ({source})\n{}", policy.to_toml()).ok();
+            writeln!(
+                out,
+                "Private memories are never exposed by a departure. Have an employment lawyer review this policy before using it in EU workplaces."
+            )
+            .ok();
+            Ok(())
+        }
+        Cmd::Departure { principal, apply } => departure(&cli.root, &principal, apply, out),
         Cmd::Embed { provider, url } => {
             let cfg_path = cli.root.join(".marrow/.marrow.toml");
             if !cli.root.join(".marrow").exists() {
@@ -1088,10 +1400,60 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
         }
         Cmd::Hub { cmd } => run_hub(cli.root, cmd, out),
         Cmd::Share {
+            action: Some(action),
+            ..
+        } => run_share(&cli.root, action, out),
+        Cmd::Grant {
+            principal,
+            target,
+            expires,
+        } => {
+            let store = open(&cli.root)?;
+            let expires_at = match expires {
+                Some(e) => Some(marrow_store::util::rfc3339_after(
+                    marrow_store::util::parse_duration_secs(&e)
+                        .ok_or_else(|| format!("bad --expires '{e}'; use e.g. 30d or 12h"))?,
+                )),
+                None => None,
+            };
+            let target = target.target();
+            store
+                .grant(&principal, &target, expires_at.clone())
+                .map_err(|e| e.to_string())?;
+            writeln!(
+                out,
+                "granted {principal} read on {target:?}{}",
+                expires_at
+                    .map(|e| format!(" until {e}"))
+                    .unwrap_or_default()
+            )
+            .ok();
+            Ok(())
+        }
+        Cmd::Revoke { principal, target } => {
+            let store = open(&cli.root)?;
+            let target = target.target();
+            if store
+                .revoke(&principal, &target)
+                .map_err(|e| e.to_string())?
+            {
+                writeln!(out, "revoked {principal} on {target:?}").ok();
+            } else {
+                writeln!(out, "{principal} had no grant on {target:?}").ok();
+            }
+            Ok(())
+        }
+        Cmd::Share {
+            action: None,
             gateway,
             space,
             token,
         } => {
+            let (Some(gateway), Some(space)) = (gateway, space) else {
+                return Err(
+                    "share needs --gateway and --space (or: share queue|approve|reject)".into(),
+                );
+            };
             let remote = marrow_store::SharedRemote {
                 url: gateway.trim_end_matches('/').to_string(),
                 space,
@@ -1311,43 +1673,6 @@ fn ingest_report(docs: &[(String, u64)]) -> String {
     s
 }
 
-/// Messages other agents have sent this session and it hasn't seen. Does NOT mark them read: the
-/// agent hasn't engaged until it explicitly acknowledges with `mem_inbox(ack=true)`, and a message
-/// shown once in a turn it ignored must surface again.
-fn unread_report(session: &str) -> Option<String> {
-    let channel = if marrow_store::Hub::active() {
-        marrow_store::Hub::open().and_then(|h| h.core()).ok()?
-    } else {
-        return None;
-    };
-    let me: Vec<String> = vec![session.to_string(), "claude".into(), "claude-code".into()];
-    let msgs = channel.unread(&me, 12).ok()?;
-    if msgs.is_empty() {
-        return None;
-    }
-
-    let mut out = format!(
-        "Marrow — {} unread message(s) from other agents:\n",
-        msgs.len()
-    );
-    for m in &msgs {
-        let subject = m.topic.as_deref().unwrap_or("(no subject)");
-        let body: String = m.body.chars().take(160).collect();
-        out.push_str(&format!("  [{subject}] {}: {body}\n", m.from));
-    }
-    out.push_str(
-        "  Reply with mem_reply(thread). mem_inbox peeks safely; after processing, call it with ack=true.\n",
-    );
-    for m in &msgs {
-        out.push_str(&format!(
-            "  thread {} = [{}]\n",
-            m.thread,
-            m.topic.as_deref().unwrap_or("(no subject)")
-        ));
-    }
-    Some(out)
-}
-
 fn watch_report(store: &Store, session: &str) -> Result<String, String> {
     use std::collections::HashSet;
     let wm_path = store.root().join(".marrow/.watch").join(session);
@@ -1394,12 +1719,6 @@ fn watch_report(store: &Store, session: &str) -> Result<String, String> {
 
     let mut out = String::new();
 
-    // Mail first: this hook runs every turn, so it is where an agent finds out it is being talked
-    // to, rather than having to suspect an inbox it has no reason to check.
-    if let Some(mail) = unread_report(session) {
-        out.push_str(&mail);
-    }
-
     if !lines.is_empty() || !others.is_empty() {
         out.push_str("Marrow — what other sessions are doing:\n");
         out.push_str(&lines.join("\n"));
@@ -1423,6 +1742,145 @@ fn watch_report(store: &Store, session: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// A hook's JSON payload from stdin (bounded), or `Null`.
+fn hook_payload() -> serde_json::Value {
+    use std::io::Read;
+    let mut buf = String::new();
+    let _ = std::io::stdin().take(1 << 20).read_to_string(&mut buf);
+    serde_json::from_str(&buf).unwrap_or(serde_json::Value::Null)
+}
+
+/// `marrow inbox` through the daemon: a room's history, or the project's rooms. `None` when the
+/// daemon is unavailable (the ledger channel answers instead).
+fn daemon_inbox(root: &std::path::Path, room: Option<&str>) -> Option<String> {
+    let project = messaging::project_key(root);
+    let req = match room {
+        Some(r) => Request::Inbox {
+            session: "human".into(),
+            room: Some(r.into()),
+            limit: Some(200),
+        },
+        None => Request::Rooms {
+            session: None,
+            project,
+            limit: Some(20),
+        },
+    };
+    Some(match messaging::rpc_ensure(req) {
+        Err(messaging::Fail::Unavailable(_)) => return None,
+        Err(messaging::Fail::Daemon(e)) => format!("error: {e}\n"),
+        Ok(Response::Rooms(r)) => messaging::render_rooms(&r),
+        Ok(Response::Messages(m)) => m
+            .iter()
+            .map(|m| format!("#{} {:>10}: {}\n", m.id, m.from_label, m.body.trim()))
+            .collect(),
+        Ok(r) => format!("unexpected daemon reply: {r:?}\n"),
+    })
+}
+
+fn session_cmd(
+    root: &std::path::Path,
+    cmd: SessionCmd,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let project = messaging::project_key(root);
+    match cmd {
+        SessionCmd::Register {
+            vendor,
+            external_id,
+            stdin,
+            name,
+            model,
+        } => {
+            let ext = if stdin {
+                hook_payload()["session_id"].as_str().map(String::from)
+            } else {
+                None
+            }
+            .or(external_id);
+            let vendor = messaging::vendor_from(&vendor);
+            let wake = messaging::wake_from_env(vendor, ext.as_deref());
+            client::ensure_running()?;
+            let s = messaging::session(&project, vendor, ext, wake, true)
+                .and_then(|s| messaging::relabel(&s, model, name))
+                .map_err(messaging::Fail::message)?;
+            writeln!(out, "{} {}", s.label, s.session).ok();
+        }
+        SessionCmd::Unregister { session, vendor } => {
+            let session = match session {
+                Some(s) => s,
+                None => {
+                    let vendor = messaging::vendor_from(&vendor);
+                    let wake = messaging::wake_from_env(vendor, None);
+                    messaging::session(&project, vendor, None, wake, false)
+                        .map_err(messaging::Fail::message)?
+                        .session
+                }
+            };
+            messaging::rpc(Request::Unregister { session }).map_err(messaging::Fail::message)?;
+            writeln!(out, "unregistered").ok();
+        }
+    }
+    Ok(())
+}
+
+fn daemon_cmd(cmd: DaemonCmd, out: &mut impl Write) -> Result<(), String> {
+    let stats = || match messaging::rpc(Request::Stats) {
+        Ok(Response::Stats(v)) => Some(v),
+        _ => None,
+    };
+    match cmd {
+        DaemonCmd::Status => match stats() {
+            Some(v) => {
+                writeln!(
+                    out,
+                    "marrowd {} running (pid {}, up {}s): {} session(s), {} room(s), {} message(s), {} KB",
+                    v["version"].as_str().unwrap_or("?"),
+                    v["pid"],
+                    v["uptime_secs"],
+                    v["sessions"],
+                    v["rooms"],
+                    v["messages"],
+                    v["db_bytes"].as_i64().unwrap_or(0) / 1024
+                )
+                .ok();
+            }
+            None => {
+                writeln!(out, "marrowd is not running (it starts on demand)").ok();
+            }
+        },
+        DaemonCmd::Stop => match stats().and_then(|v| v["pid"].as_u64()) {
+            Some(pid) if messaging::terminate(pid as u32) => {
+                writeln!(out, "marrowd stopped").ok();
+            }
+            Some(pid) => return Err(format!("could not stop marrowd (pid {pid})")),
+            None => {
+                writeln!(out, "marrowd is not running").ok();
+            }
+        },
+        DaemonCmd::Resume { room } => {
+            if !at_terminal() {
+                return Err(
+                    "resuming a room is for a person at a terminal (or the dashboard)".into(),
+                );
+            }
+            messaging::rpc_ensure(Request::Resume { room: room.clone() })
+                .map_err(messaging::Fail::message)?;
+            writeln!(out, "room {room} resumed: agents may wake each other again").ok();
+        }
+    }
+    Ok(())
+}
+
+/// Whether a person is at this CLI: stdin and stdout are both terminals. Agent tool shells run
+/// commands without a TTY, so only then may the CLI speak as `human`, which the daemon exempts
+/// from the loop guard. Residual risk, accepted: any same-uid process can reach the daemon socket
+/// directly (or hold a real TTY); a same-uid process with a real TTY is the user.
+fn at_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 fn human_bytes(n: u64) -> String {
     if n >= 1024 * 1024 {
         format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
@@ -1433,8 +1891,128 @@ fn human_bytes(n: u64) -> String {
     }
 }
 
+/// `marrow departure`: show (or with `apply`, do) what the departure policy does to `principal`.
+fn departure(
+    root: &std::path::Path,
+    principal: &str,
+    apply: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    use marrow_store::{DeparturePolicy, PrivatePolicy};
+    let store = open(root)?;
+    let policy = DeparturePolicy::load(store.root()).map_err(|e| e.to_string())?;
+    let plan = store
+        .departure(principal, &policy, apply)
+        .map_err(|e| e.to_string())?;
+    let mode = if apply {
+        "applied"
+    } else {
+        "dry run; --apply to do it"
+    };
+    writeln!(out, "departure of {principal} ({mode}):").ok();
+    match &plan.transfer_to {
+        Some(to) => writeln!(
+            out,
+            "  team memories: {} transferred to {to} (original signer kept; signed transfer events in the ledger){}",
+            plan.team.len(),
+            ids_suffix(&plan.team)
+        ),
+        None => writeln!(out, "  team memories: {} kept as they are", plan.kept_team),
+    }
+    .ok();
+    match policy.private_memories {
+        PrivatePolicy::Expire(days) => writeln!(
+            out,
+            "  private memories: {} stay private and expire in {days} days{}",
+            plan.private.len(),
+            ids_suffix(&plan.private)
+        ),
+        PrivatePolicy::StayPrivate => writeln!(
+            out,
+            "  private memories: {} stay private, untouched",
+            plan.kept_private
+        ),
+    }
+    .ok();
+    Ok(())
+}
+
+fn ids_suffix(ids: &[String]) -> String {
+    if ids.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", ids.join(", "))
+    }
+}
+
+/// Write `text` to `path` via a temp file and rename, so a crash never leaves half a file.
+fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp-marrow");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
 fn open(root: &std::path::Path) -> Result<Store, String> {
-    Store::open(root).map_err(|e| e.to_string())
+    let store = Store::open(root).map_err(|e| e.to_string())?;
+    store.set_viewer(None, "cli");
+    Ok(store)
+}
+
+/// `marrow share queue|approve|reject`: the human half of promotion (agents only nominate).
+fn run_share(root: &std::path::Path, action: ShareCmd, out: &mut impl Write) -> Result<(), String> {
+    let store = open(root)?;
+    let kinds = |fs: &[marrow_store::Finding], blocking: bool| {
+        fs.iter()
+            .filter(|f| f.blocking == blocking)
+            .map(|f| f.kind)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match action {
+        ShareCmd::Queue => {
+            let queue = store.share_queue().map_err(|e| e.to_string())?;
+            if queue.is_empty() {
+                writeln!(out, "nothing waiting for approval").ok();
+            }
+            for n in queue {
+                let topic = if n.topic.is_empty() { "-" } else { &n.topic };
+                writeln!(
+                    out,
+                    "{} {topic} — by {} — {}",
+                    n.id, n.nominated_by, n.reason
+                )
+                .ok();
+                let secrets = kinds(&n.findings, true);
+                if !secrets.is_empty() {
+                    writeln!(out, "  BLOCKED: looks like secrets ({secrets})").ok();
+                }
+                let pii = kinds(&n.findings, false);
+                if !pii.is_empty() {
+                    writeln!(out, "  note: contains {pii}").ok();
+                }
+            }
+        }
+        ShareCmd::Approve { id, force } => {
+            let findings = store.approve_share(&id, force).map_err(|e| e.to_string())?;
+            writeln!(out, "{id} is now visible to the team").ok();
+            let pii = kinds(&findings, false);
+            if !pii.is_empty() {
+                writeln!(out, "note: it contains {pii}").ok();
+            }
+        }
+        ShareCmd::Reject { id } => {
+            if store.reject_share(&id).map_err(|e| e.to_string())? {
+                writeln!(out, "{id} stays private").ok();
+            } else {
+                writeln!(out, "{id} was not waiting for approval").ok();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_memory(
@@ -1471,6 +2049,7 @@ fn build_memory(
             created_at: String::new(),
             updated_at: String::new(),
             hmac: None,
+            ..Default::default()
         },
         body,
     }

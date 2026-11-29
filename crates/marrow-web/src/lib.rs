@@ -10,7 +10,10 @@ use marrow_memdocs::{Decay, Frontmatter, Memory, MemoryKind, Provenance, Scope, 
 use marrow_store::{Hub, Store};
 use serde_json::{json, Value};
 
+mod channel;
 mod graph;
+
+pub use channel::{ChannelWatch, MAX_STREAMS};
 
 /// The dashboard single-page app, embedded so the binary is self-contained.
 pub const DASHBOARD: &str = include_str!("../assets/dashboard.html");
@@ -47,7 +50,8 @@ pub fn route(default_root: Option<&Path>, method: &str, target: &str, body: &str
         ("POST", "/api/project/init") => return hub_init(body),
         ("POST", "/api/project/share") => return project_share(body),
         ("POST", "/api/project/unshare") => return project_unshare(body),
-        ("POST", "/api/channel/reply") => return channel_reply(default_root, body),
+        ("POST", "/api/channel/send") => return channel_post(default_root, &query, body, false),
+        ("POST", "/api/channel/resume") => return channel_post(default_root, &query, body, true),
         _ => {}
     }
 
@@ -224,13 +228,19 @@ fn pulse(default_root: Option<&Path>, query: &HashMap<String, String>) -> Respon
 }
 
 /// List sub-directories of a path so the UI can navigate the filesystem to add a project. Local
-/// dashboard only, so browsing the user's own machine is fine.
+/// dashboard only, and confined to the user's home folder.
 fn browse(query: &HashMap<String, String>) -> Response {
-    let path = query
+    let home = home_dir();
+    let home = home.canonicalize().unwrap_or(home);
+    let requested = query
         .get("path")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(home_dir);
+        .unwrap_or_else(|| home.clone());
+    let path = match requested.canonicalize() {
+        Ok(p) if p.starts_with(&home) => p,
+        _ => return error("browsing is limited to folders under your home folder"),
+    };
     let mut dirs = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&path) {
         for e in rd.flatten() {
@@ -248,7 +258,10 @@ fn browse(query: &HashMap<String, String>) -> Response {
     dirs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     json_ok(json!({
         "path": path.display().to_string(),
-        "parent": path.parent().map(|p| p.display().to_string()),
+        "parent": path
+            .parent()
+            .filter(|p| p.starts_with(&home))
+            .map(|p| p.display().to_string()),
         "dirs": dirs,
     }))
 }
@@ -266,14 +279,48 @@ fn channel_store(default_root: Option<&Path>) -> Result<Store, String> {
     store.map_err(|e| e.to_string())
 }
 
+/// The Channel view. Rooms, messages and presence come from `marrowd` for the selected project;
+/// when the daemon cannot be reached (Windows, or it will not start) the old ledger channel is
+/// shown read-only with a notice saying why.
 fn channel(default_root: Option<&Path>, query: &HashMap<String, String>) -> Response {
+    let notice = match project_root(default_root, query.get("project").map(String::as_str)) {
+        Some(root) => match channel::get(&root, query) {
+            Ok(response) => return response,
+            Err(why) => why,
+        },
+        None => "no project selected".to_string(),
+    };
+    ledger_channel(default_root, query, &notice)
+}
+
+/// Human actions (post, resume). They exist only on the daemon: the fallback is read-only.
+fn channel_post(
+    default_root: Option<&Path>,
+    query: &HashMap<String, String>,
+    body: &str,
+    resume: bool,
+) -> Response {
+    let Some(root) = project_root(default_root, query.get("project").map(String::as_str)) else {
+        return error("no project — pass ?project=<name> or start marrow-serve with --root");
+    };
+    let v = parse_body(body);
+    if resume {
+        channel::resume(&v)
+    } else {
+        channel::send(&root, &v)
+    }
+}
+
+fn ledger_channel(
+    default_root: Option<&Path>,
+    query: &HashMap<String, String>,
+    notice: &str,
+) -> Response {
     let store = match channel_store(default_root) {
         Ok(s) => s,
-        Err(_) => return json_ok(json!({ "rooms": [] })),
+        Err(_) => return json_ok(json!({ "daemon": false, "notice": notice, "rooms": [] })),
     };
 
-    // Room summaries are intentionally cheap. The dashboard fetches one conversation only after
-    // the person opens it, instead of serializing every message in the busiest 50 rooms up front.
     if let Some(thread) = query.get("thread").filter(|s| !s.is_empty()) {
         let messages = match store.thread(thread) {
             Ok(messages) => messages,
@@ -281,6 +328,7 @@ fn channel(default_root: Option<&Path>, query: &HashMap<String, String>) -> Resp
         };
         let topic = messages.iter().find_map(|m| m.topic.clone());
         return json_ok(json!({
+            "daemon": false,
             "thread": thread,
             "topic": topic,
             "messages": messages.iter().map(|m| json!({
@@ -308,41 +356,12 @@ fn channel(default_root: Option<&Path>, query: &HashMap<String, String>) -> Resp
             })
         })
         .collect();
-    json_ok(json!({ "rooms": items }))
-}
-
-fn channel_reply(default_root: Option<&Path>, body: &str) -> Response {
-    let v = parse_body(body);
-    let Some(thread) = v
-        .get("thread")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return error("reply needs a thread");
-    };
-    let Some(text) = v
-        .get("body")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return error("reply needs a body");
-    };
-    let store = match channel_store(default_root) {
-        Ok(store) => store,
-        Err(e) => return error(&e),
-    };
-    if store.thread(thread).map(|m| m.is_empty()).unwrap_or(true) {
-        return error("that room does not exist");
-    }
-    match store.post_to_room("human", "all", Some(thread), "reply", text, None) {
-        Ok(_) => json_ok(json!({ "ok": true, "thread": thread })),
-        Err(e) => error(&e.to_string()),
-    }
+    json_ok(json!({ "daemon": false, "notice": notice, "rooms": items }))
 }
 
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -549,6 +568,7 @@ fn new_memory(
             created_at: String::new(),
             updated_at: String::new(),
             hmac: None,
+            ..Default::default()
         },
         body: body.into(),
     }
@@ -721,32 +741,100 @@ fn provenance(store: &Store, id: &str) -> Response {
 /// the hive and any registered project, no single served store.
 pub fn serve(root: Option<PathBuf>, addr: &str) -> Result<(), String> {
     let server = tiny_http::Server::http(addr).map_err(|e| e.to_string())?;
+    let token: std::sync::Arc<str> = launch_token()?.into();
     match &root {
         Some(r) => println!(
-            "Marrow dashboard on http://{addr}  (store: {})",
+            "Marrow dashboard on http://{addr}/#t={token}  (store: {})",
             r.display()
         ),
         None => {
-            println!("Marrow dashboard on http://{addr}  (centralized — every registered project)")
+            println!("Marrow dashboard on http://{addr}/#t={token}  (centralized — every registered project)")
         }
     }
     for request in server.incoming_requests() {
         // Anchor validation and hive graphs can be expensive. A single slow read must not freeze
         // every pulse, message, and detail request behind it.
         let request_root = root.clone();
-        std::thread::spawn(move || respond(request, request_root.as_deref()));
+        let token = token.clone();
+        std::thread::spawn(move || respond(request, request_root.as_deref(), &token));
     }
     Ok(())
 }
 
-fn respond(mut request: tiny_http::Request, root: Option<&Path>) {
+/// Where this launch's dashboard token is kept (0600, under the private run dir).
+pub fn token_path() -> PathBuf {
+    marrow_daemon::paths::run_dir().join("dashboard.token")
+}
+
+/// A fresh random token for this launch, written to [`token_path`]. Any local OS user can reach
+/// 127.0.0.1, and the dashboard speaks as the human (no loop guard), so every `/api/*` call must
+/// prove it came from someone who could read this user's files or the printed URL.
+fn launch_token() -> Result<String, String> {
+    let mut raw = [0u8; 32];
+    getrandom::getrandom(&mut raw)
+        .map_err(|e| format!("no randomness for the dashboard token: {e}"))?;
+    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let path = token_path();
+    if let Some(dir) = path.parent() {
+        marrow_daemon::paths::ensure_private_dir(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, &token).map_err(|e| e.to_string())?;
+    marrow_daemon::paths::make_private_file(&tmp).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(token)
+}
+
+/// The request carries this launch's token: the `X-Marrow-Token` header, or a `t` query parameter
+/// (an `EventSource` cannot set headers). Compared in constant time.
+fn token_ok(headers: &[tiny_http::Header], query: &HashMap<String, String>, token: &str) -> bool {
+    let got = headers
+        .iter()
+        .find(|h| h.field.equiv("X-Marrow-Token"))
+        .map(|h| h.value.as_str().to_string())
+        .or_else(|| query.get("t").cloned())
+        .unwrap_or_default();
+    got.len() == token.len()
+        && got
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+fn respond(mut request: tiny_http::Request, root: Option<&Path>, token: &str) {
     let method = request.method().as_str().to_string();
     let target = request.url().to_string();
+    // DNS rebinding: a foreign site re-pointed at 127.0.0.1 still sends its own Host, so only
+    // loopback names may read or write anything here.
+    if !local_host(request.headers()) {
+        let response = tiny_http::Response::from_string("unknown Host").with_status_code(403);
+        let _ = request.respond(response);
+        return;
+    }
     if method == "POST" && !same_origin(request.headers()) {
         let response =
             tiny_http::Response::from_string("foreign origin is not allowed").with_status_code(403);
         let _ = request.respond(response);
         return;
+    }
+    {
+        let (path, query) = split_target(&target);
+        if path.starts_with("/api/") && !token_ok(request.headers(), &query, token) {
+            let response = tiny_http::Response::from_string(
+                "missing or wrong dashboard token: open the URL marrow printed",
+            )
+            .with_status_code(401);
+            let _ = request.respond(response);
+            return;
+        }
+    }
+    if method == "GET" {
+        let (path, query) = split_target(&target);
+        if path == "/api/channel/stream" {
+            let project = project_root(root, query.get("project").map(String::as_str));
+            return channel::stream(request, project.as_deref());
+        }
     }
     let mut body = String::new();
     if method == "POST" {
@@ -764,6 +852,22 @@ fn respond(mut request: tiny_http::Request, root: Option<&Path>) {
         .with_header(ctype)
         .with_header(nocache);
     let _ = request.respond(http);
+}
+
+/// The request's Host is a loopback name (`localhost`, `127.0.0.1`, `[::1]`, any port).
+fn local_host(headers: &[tiny_http::Header]) -> bool {
+    let Some(host) = headers
+        .iter()
+        .find(|header| header.field.equiv("Host"))
+        .map(|header| header.value.as_str().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host.as_str(),
+    };
+    matches!(name, "localhost" | "127.0.0.1" | "[::1]")
 }
 
 /// Browser writes must come from the dashboard that received the request. Requests without an
@@ -938,7 +1042,60 @@ fn error(message: &str) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::same_origin;
+    use super::{local_host, route, same_origin, token_ok};
+
+    #[test]
+    fn api_calls_need_the_launch_token() {
+        let h =
+            |k: &str, v: &str| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap();
+        let none = std::collections::HashMap::new();
+        let tok = "ab".repeat(32);
+        assert!(!token_ok(&[], &none, &tok), "missing");
+        assert!(
+            !token_ok(&[h("X-Marrow-Token", "nope")], &none, &tok),
+            "wrong"
+        );
+        assert!(
+            !token_ok(&[h("X-Marrow-Token", &"ab".repeat(31))], &none, &tok),
+            "prefix"
+        );
+        assert!(token_ok(&[h("X-Marrow-Token", &tok)], &none, &tok));
+        let q = std::collections::HashMap::from([("t".to_string(), tok.clone())]);
+        assert!(token_ok(&[], &q, &tok), "query form, for EventSource");
+    }
+
+    #[test]
+    fn only_loopback_hosts_are_served() {
+        for ok in [
+            "127.0.0.1:8088",
+            "localhost",
+            "LOCALHOST:1",
+            "[::1]:8088",
+            "[::1]",
+        ] {
+            assert!(local_host(&[header("Host", ok)]), "{ok}");
+        }
+        for bad in [
+            "attacker.example",
+            "attacker.example:8088",
+            "127.0.0.1.nip.io",
+            "",
+        ] {
+            assert!(!local_host(&[header("Host", bad)]), "{bad}");
+        }
+        assert!(!local_host(&[]), "missing Host");
+    }
+
+    #[test]
+    fn browse_is_confined_to_home() {
+        let home = super::home_dir();
+        let home = home.canonicalize().unwrap_or(home);
+        if home != std::path::Path::new("/") {
+            assert_ne!(route(None, "GET", "/api/browse?path=%2F", "").status, 200);
+        }
+        let escape = format!("/api/browse?path={}%2F..%2F..", home.display());
+        assert_ne!(route(None, "GET", &escape, "").status, 200);
+    }
 
     fn header(name: &str, value: &str) -> tiny_http::Header {
         tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()

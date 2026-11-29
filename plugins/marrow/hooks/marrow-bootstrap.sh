@@ -12,6 +12,12 @@ marrow="$(command -v marrow || true)"
 [ -z "$marrow" ] && [ -x "$HOME/.local/bin/marrow" ] && marrow="$HOME/.local/bin/marrow"
 [ -z "$marrow" ] && [ -x "$root/target/release/marrow" ] && marrow="$root/target/release/marrow"
 [ -z "$marrow" ] && exit 0
+
+# Register this session with marrowd so other agents (any vendor) can message and wake it. In the
+# background: the daemon may need a moment to start and the briefing must not wait for it.
+input="$(cat 2>/dev/null || true)"
+printf '%s' "$input" | "$marrow" --root "$root" session register --vendor claude-code --stdin >/dev/null 2>&1 &
+
 [ -d "$root/.marrow" ] || exit 0
 
 # Consolidation merges memories, so it stays something the user asks for. The briefing points it out

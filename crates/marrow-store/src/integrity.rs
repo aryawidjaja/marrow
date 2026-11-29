@@ -26,6 +26,7 @@
 use hmac::{Hmac, Mac};
 use marrow_memdocs::{
     CodeAnchor, Decay, Frontmatter, Memory, MemoryKind, Provenance, Ref, RefKind, Scope, Status,
+    Visibility,
 };
 use sha2::Sha256;
 
@@ -113,8 +114,9 @@ fn ref_kind_tag(kind: RefKind) -> &'static str {
 }
 
 /// Canonical bytes the signature covers. See the module docs for the covered-field list and the
-/// framing scheme. This is the single source of truth for what `sign`/`verify` operate over.
-fn canonical_bytes(memory: &Memory) -> Vec<u8> {
+/// framing scheme. This is the single source of truth for what `sign`/`verify` operate over, and
+/// for the Ed25519 signatures in [`crate::identity`].
+pub(crate) fn canonical_bytes(memory: &Memory) -> Vec<u8> {
     // Exhaustive destructuring (no `..`) is intentional: adding a field to any covered struct then
     // becomes a compile error here, forcing a deliberate cover/exclude decision rather than
     // silently leaving the new field unsigned. Do NOT reorder these bindings — the golden test
@@ -137,6 +139,16 @@ fn canonical_bytes(memory: &Memory) -> Vec<u8> {
         created_at,
         updated_at,
         hmac: _, // the signature itself, deliberately not signed
+        valid_from,
+        valid_to,
+        superseded_by,
+        questions,
+        aliases,
+        signature: _, // the Ed25519 signature itself, deliberately not signed
+        signer,
+        owner,
+        visibility,
+        grants,
     } = &memory.frontmatter;
     let Scope { project_id } = scope;
     let Provenance {
@@ -204,6 +216,42 @@ fn canonical_bytes(memory: &Memory) -> Vec<u8> {
     c.str_field(created_at)
         .str_field(updated_at)
         .str_field(memory.body.trim());
+
+    // Fields added after v1 are appended only when set, each behind its own name tag, so every
+    // memory written before they existed keeps its exact canonical bytes (and its signatures).
+    for (name, value) in [
+        ("valid_from", valid_from),
+        ("valid_to", valid_to),
+        ("superseded_by", superseded_by),
+        ("signer", signer),
+        ("owner", owner),
+    ] {
+        if let Some(v) = value {
+            c.str_field(name).str_field(v);
+        }
+    }
+    if let Some(v) = visibility {
+        let tag = match v {
+            Visibility::Private => "private",
+            Visibility::Team => "team",
+        };
+        c.str_field("visibility").str_field(tag);
+    }
+    if !grants.is_empty() {
+        c.str_field("grants").count(grants.len());
+        for g in grants {
+            c.str_field(&g.principal)
+                .opt_str_field(g.expires_at.as_deref());
+        }
+    }
+    for (name, list) in [("questions", questions), ("aliases", aliases)] {
+        if !list.is_empty() {
+            c.str_field(name).count(list.len());
+            for s in list {
+                c.str_field(s);
+            }
+        }
+    }
 
     c.finish()
 }
@@ -287,6 +335,7 @@ mod tests {
                 created_at: "2026-06-06T00:00:00Z".into(),
                 updated_at: "2026-06-06T00:00:00Z".into(),
                 hmac: None,
+                ..Default::default()
             },
             body: "hello".into(),
         }
@@ -337,6 +386,7 @@ mod tests {
                 created_at: "2026-06-06T00:00:00Z".into(),
                 updated_at: "2026-06-07T00:00:00Z".into(),
                 hmac: Some("ignored-not-covered".into()),
+                ..Default::default()
             },
             body: "We use JWT for sessions.\n\nRotated every 24h.\n".into(),
         }

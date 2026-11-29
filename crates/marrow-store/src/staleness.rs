@@ -86,6 +86,7 @@ mod tests {
                 created_at: "2026-06-06T00:00:00Z".into(),
                 updated_at: "2026-06-06T00:00:00Z".into(),
                 hmac: None,
+                ..Default::default()
             },
             body: "Calc::add sums two ints".into(),
         }

@@ -9,8 +9,11 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
+pub mod handover;
+pub mod messaging;
 pub mod prompts;
 pub mod remote;
+pub mod team;
 pub mod tools;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -142,7 +145,11 @@ mod tests {
                 json!({"kind":"fact","topic":format!("t{i}"),"body":format!("alpha fact number {i}")}),
             );
         }
-        let resp = call(dir.path(), "mem_search", json!({"text":"alpha"}));
+        let resp = call(
+            dir.path(),
+            "mem_search",
+            json!({"text":"alpha","format":"json"}),
+        );
         let text = result_text(&resp);
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         // No caller-supplied limit, yet the payload is capped, not the whole brain.
@@ -333,7 +340,7 @@ mod tests {
             text.contains("issue_token"),
             "warm start must surface the stale memory: {text}"
         );
-        assert!(text.contains("stale_note"));
+        assert!(text.contains("stale (1): cited code CHANGED"), "{text}");
     }
 
     #[test]

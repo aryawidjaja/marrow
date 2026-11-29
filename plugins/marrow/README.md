@@ -9,7 +9,8 @@ Shared memory and collision-avoidance for parallel Claude Code sessions.
 
 ## Prerequisites
 
-The plugin wires Claude Code up to the `marrow` binaries; it does not contain them.
+The plugin wires Claude Code up to the `marrow` binaries (`marrow`, `marrow-mcp`, and on macOS/Linux
+the `marrowd` messaging daemon, which starts on demand); it does not contain them.
 
 ```bash
 brew install aryawidjaja/marrow/marrow      # macOS / Linux

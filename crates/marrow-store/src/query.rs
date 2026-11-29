@@ -19,6 +19,9 @@ pub struct Query {
     pub max_tokens: Option<usize>,
     /// Hybrid search weight: 0 = keyword only, 1 = semantic only. None uses the store default.
     pub hybrid_weight: Option<f64>,
+    /// Who is asking. Every lane admits only what this viewer may see; `None` is the store owner.
+    /// A store with its own viewer ([`crate::Store::set_viewer`]) overrides this.
+    pub viewer: Option<crate::team::Viewer>,
 }
 
 impl Query {

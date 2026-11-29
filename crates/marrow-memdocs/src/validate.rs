@@ -10,6 +10,10 @@ use crate::types::{Memory, MemoryKind, Status};
 pub const TOPIC_MAX: usize = 48;
 /// `area` is the feature bucket a memory lives in (`auth`, `billing`).
 pub const AREA_MAX: usize = 32;
+/// `questions` and `aliases` are retrieval keys, not a second body: a few short entries each.
+pub const KEYS_MAX: usize = 16;
+pub const QUESTION_MAX: usize = 300;
+pub const ALIAS_MAX: usize = 64;
 
 /// A single validation problem, naming the offending field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +91,24 @@ pub fn validate(memory: &Memory) -> Result<(), Vec<Violation>> {
         }
     }
 
+    for (field, keys, max) in [
+        ("questions", &fm.questions, QUESTION_MAX),
+        ("aliases", &fm.aliases, ALIAS_MAX),
+    ] {
+        if keys.len() > KEYS_MAX {
+            v.push(viol(field, &format!("at most {KEYS_MAX} entries")));
+        }
+        if keys
+            .iter()
+            .any(|k| k.trim().is_empty() || k.contains('\n') || k.chars().count() > max)
+        {
+            v.push(viol(
+                field,
+                &format!("each entry must be one non-empty line of at most {max} characters"),
+            ));
+        }
+    }
+
     // Kind-specific rules.
     match fm.kind {
         MemoryKind::Decision => {
@@ -154,7 +176,7 @@ mod tests {
                 tags: vec![],
                 created_at: "2026-06-06T00:00:00Z".into(),
                 updated_at: "2026-06-06T00:00:00Z".into(),
-                hmac: None,
+                ..Frontmatter::default()
             },
             body: "An entity description.".into(),
         }
@@ -195,6 +217,16 @@ mod tests {
         let mut m = base(MemoryKind::Entity);
         m.body = "   ".into();
         assert!(validate(&m).unwrap_err().iter().any(|e| e.field == "body"));
+    }
+
+    #[test]
+    fn oversized_retrieval_keys_fail() {
+        let mut m = base(MemoryKind::Fact);
+        m.frontmatter.aliases = vec!["a".repeat(ALIAS_MAX + 1)];
+        m.frontmatter.questions = vec!["q?".into(); KEYS_MAX + 1];
+        let errs = validate(&m).unwrap_err();
+        assert!(errs.iter().any(|e| e.field == "aliases"));
+        assert!(errs.iter().any(|e| e.field == "questions"));
     }
 
     #[test]

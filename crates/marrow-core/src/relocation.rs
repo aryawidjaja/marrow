@@ -1,31 +1,55 @@
-//! Cross-file content relocation search (the S4 check).
+//! The file walk behind the cross-file relocation search (the S4 check).
 //!
-//! Collapses whitespace in the snippet and in every `.rs` file under the repo root, then
-//! tests substring containment. This absorbs reformatting but is intentionally blind to
+//! S4 collapses whitespace in the snippet and in every candidate source file, then tests
+//! substring containment. This absorbs reformatting but is intentionally blind to
 //! identifier renames (the changed text breaks the match) — the complement of S3.
 
 use std::fs;
 use std::path::Path;
 
-use crate::fingerprint::normalize_ws;
+use crate::gitignore::{self, Rule};
+use crate::parser::Lang;
 
-/// Search the repo for the normalized snippet. Returns `(relative_path, line)` of the
-/// first matching `.rs` file, or `None` if it appears nowhere.
-pub fn relocate(repo_root: &Path, norm: &str, snippet: &str) -> Option<(String, usize)> {
-    for path in rust_files(repo_root) {
-        let Ok(text) = fs::read_to_string(&path) else {
+/// Directories that never hold first-party source, skipped whatever `.gitignore` says.
+const SKIP_DIRS: &[&str] = &["target", "node_modules", ".git", "dist", "build", "vendor"];
+
+/// Repo-relative paths (posix separators) of every parseable source file under `root`,
+/// sorted for deterministic results. Honours `.gitignore` files, skips [`SKIP_DIRS`], and
+/// does not follow symlinks.
+pub fn source_files(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    collect(root, "", &mut Vec::new(), &mut out);
+    out.sort();
+    out
+}
+
+/// `prefix` is the directory's repo-relative path with a trailing `/` (`""` at the root).
+fn collect(root: &Path, prefix: &str, rules: &mut Vec<Rule>, out: &mut Vec<String>) {
+    let dir = root.join(prefix);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let inherited = rules.len();
+    if let Ok(text) = fs::read_to_string(dir.join(".gitignore")) {
+        rules.extend(gitignore::parse(prefix, &text));
+    }
+    for entry in entries.flatten() {
+        let (Ok(name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type()) else {
             continue;
         };
-        if normalize_ws(&text).contains(norm) {
-            let rel = path
-                .strip_prefix(repo_root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            return Some((rel, approx_line(&text, snippet)));
+        let rel = format!("{prefix}{name}");
+        if kind.is_dir() {
+            if !SKIP_DIRS.contains(&name.as_str()) && !gitignore::ignored(rules, &rel, true) {
+                collect(root, &format!("{rel}/"), rules, out);
+            }
+        } else if kind.is_file()
+            && Lang::from_path(&name).is_some()
+            && !gitignore::ignored(rules, &rel, false)
+        {
+            out.push(rel);
         }
     }
-    None
+    rules.truncate(inherited);
 }
 
 /// Best-effort 1-based line of the match: the first line whose trimmed text contains the
@@ -40,74 +64,52 @@ pub fn approx_line(text: &str, snippet: &str) -> usize {
         .unwrap_or(1)
 }
 
-/// All `.rs` files under `root`, sorted for deterministic results.
-fn rust_files(root: &Path) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    collect(root, &mut out);
-    out.sort();
-    out
-}
-
-fn collect(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
-    fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+    #[test]
+    fn walk_respects_gitignore_and_skip_dirs() {
         let dir = tempfile::tempdir().unwrap();
-        for (rel, src) in files {
+        for rel in [
+            "src/a.rs",
+            "web/app.tsx",
+            "tools/x.py",
+            "cmd/main.go",
+            "README.md",
+            "target/debug/gen.rs",
+            "web/node_modules/pkg/index.ts",
+            "web/dist/app.js",
+            "build/out.py",
+            "vendor/dep/dep.go",
+            ".git/hooks/x.py",
+            "generated/api.ts",
+            "src/scratch.rs",
+            "src/keep/scratch.rs",
+            "tools/tmp/y.py",
+        ] {
             let p = dir.path().join(rel);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(p, src).unwrap();
+            fs::write(p, "").unwrap();
         }
-        dir
+        fs::write(dir.path().join(".gitignore"), "/generated/\n").unwrap();
+        fs::write(dir.path().join("src/.gitignore"), "/scratch.rs\n").unwrap();
+        fs::write(dir.path().join("tools/.gitignore"), "tmp/\n").unwrap();
+        assert_eq!(
+            source_files(dir.path()),
+            [
+                "cmd/main.go",
+                "src/a.rs",
+                "src/keep/scratch.rs",
+                "tools/x.py",
+                "web/app.tsx"
+            ]
+        );
     }
 
     #[test]
-    fn finds_in_origin_file() {
-        let snippet = "fn f(x: i32) -> i32 { x + 1 }";
-        let dir = repo(&[("a.rs", "fn f(x: i32) -> i32 { x + 1 }\n")]);
-        let hit = relocate(dir.path(), &normalize_ws(snippet), snippet);
-        assert_eq!(hit.unwrap().0, "a.rs");
-    }
-
-    #[test]
-    fn finds_after_cross_file_move() {
-        let snippet = "fn f(x: i32) -> i32 { x + 1 }";
-        let dir = repo(&[
-            ("a.rs", "const Z: u8 = 0;\n"),
-            ("b.rs", "struct Other;\nfn f(x: i32) -> i32 { x + 1 }\n"),
-        ]);
-        let (path, line) = relocate(dir.path(), &normalize_ws(snippet), snippet).unwrap();
-        assert_eq!(path, "b.rs");
-        assert_eq!(line, 2);
-    }
-
-    #[test]
-    fn matches_through_whitespace_reformat() {
-        let snippet = "fn f(x: i32) -> i32 { x + 1 }";
-        let dir = repo(&[("a.rs", "fn f(x: i32)   ->   i32 {\n    x + 1\n}\n")]);
-        assert!(relocate(dir.path(), &normalize_ws(snippet), snippet).is_some());
-    }
-
-    #[test]
-    fn not_found_is_none() {
-        let snippet = "fn f(x: i32) -> i32 { x + 1 }";
-        let dir = repo(&[("a.rs", "fn other() {}\n")]);
-        assert!(relocate(dir.path(), &normalize_ws(snippet), snippet).is_none());
+    fn approx_line_finds_first_snippet_line() {
+        assert_eq!(approx_line("a\n  fn f() {\n}\n", "fn f() {\n}"), 2);
+        assert_eq!(approx_line("a\n", "fn f() {}"), 1);
     }
 }

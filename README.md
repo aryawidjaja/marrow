@@ -31,8 +31,9 @@ It also does three things the built-in memory does not:
 
 - **One brain across projects.** Built-in memory is per repository. Marrow's hive lets an agent in
   `api` recall what `webapp` knows.
-- **One brain across machines and teammates.** Built-in memory is explicitly machine-local. Marrow
-  syncs through a relay you run, or [Spinal Cloud](https://spinal.cloud) if you would rather not.
+- **One brain across machines and teammates (beta).** Built-in memory is explicitly machine-local.
+  Marrow can point one project's memory tools at a server you run. It is remote routing, not sync:
+  nothing is copied between machines. A hosted option is on the roadmap.
 - **One brain across tools.** Claude Code, Cursor and Codex read and write the same memory over MCP.
 
 And because several agents share it, it also keeps them from colliding: a file another live session
@@ -100,7 +101,7 @@ The two are not exclusive. Auto memory is Claude's private scratchpad; Marrow is
 Then install the binaries it drives (`brew install aryawidjaja/marrow/marrow`, or
 `irm marrow.works/install.ps1 | iex` on Windows) and restart.
 
-**Everything else** — Cursor, Codex, Claude Desktop, or if you would rather not use a plugin:
+**Without the plugin** (Claude Code, and Codex when it is installed):
 ```bash
 brew install aryawidjaja/marrow/marrow    # macOS/Linux; Windows: irm marrow.works/install.ps1 | iex
 marrow setup                              # add --global to wire every repo at once
@@ -108,7 +109,9 @@ marrow setup                              # add --global to wire every repo at o
 `marrow setup` seeds your brain with what it can work out about the repo on its own, so the first
 session is not empty, and reports anything still missing. Restart your agent afterwards. The hooks
 need `jq` and never block your work when Marrow is unavailable. Already mid-session? Run
-**`/marrow-save`** to keep what is worth carrying forward.
+**`/marrow-save`** to keep what is worth carrying forward. Use the plugin or `marrow setup`, not
+both. Cursor and other MCP clients are not wired by `marrow setup`: add the server
+[by hand](#using-cursor-codex-or-other-mcp-agents).
 
 Changed your mind? `marrow uninstall` puts everything back and keeps your memories. More ways to
 install, including the no-terminal Claude Desktop bundle, are [further down](#more-install-options).
@@ -120,7 +123,7 @@ The memory lives in `.marrow/` in your project.
 Marrow isn't a black box, it's a graph you can explore, like a second brain.
 
 ```bash
-marrow-serve          # opens the dashboard at http://localhost:8088
+marrow-serve          # serves the dashboard; open http://localhost:8088 yourself
 ```
 
 Every memory is a neuron, grouped into the area it belongs to, so the graph has real structure
@@ -178,8 +181,9 @@ behind your back.
 
 ## One brain across your devices (beta)
 
-Each project is local and private by default. Share the *one* project you want synced, and the rest
-stay on your machine. It's like sharing a repo, not your whole disk.
+Each project is local and private by default. Share the *one* project you want shared, and the rest
+stay on your machine. This is remote routing, not sync: a shared project's memory lives on the
+server, nothing is copied back, and its tools need the server to be reachable.
 
 ```bash
 # once, on a server (Docker, Fly.io, any host; see deploy/)
@@ -229,11 +233,12 @@ scoop install https://github.com/aryawidjaja/marrow/releases/latest/download/mar
 ```
 
 Either way you get `marrow`, `marrow-mcp`, `marrow-serve` and `marrow-server`, no admin rights, no
-Rust, semantic search already built in.
+Rust. The Windows build includes the embedding model for semantic search.
 
-**Just want it in Claude Desktop?** Download `marrow-mcp.mcpb` from
-[Releases](https://github.com/aryawidjaja/marrow/releases/latest) and double-click. No terminal at
-all: it asks which project to remember and that is the whole setup.
+**Claude Desktop:** download `marrow-mcp.mcpb` from
+[Releases](https://github.com/aryawidjaja/marrow/releases/latest) and double-click; it asks which
+project to remember. You get the memory tools only: no hooks, so nothing is briefed or captured
+automatically.
 
 The hooks that warm-start sessions and stop two agents editing the same file are shell scripts, so
 they need [Git for Windows](https://git-scm.com/download/win) and [jq](https://jqlang.github.io/jq/).
@@ -246,31 +251,33 @@ way inside it and everything behaves exactly as it does on Linux.
 
 ## Bringing in an existing project
 
-A fresh brain starts empty. To seed it from docs you already have, the first warm start nudges your
-agent to run `marrow ingest`, it lists your README and `docs/` and distills them into memory. After
-that, later sessions can start with those memories available. Any time, run **`/marrow-save`** to
+`marrow setup` seeds a few facts it can read from the repo's manifests. To add what is in your
+docs, the first warm start nudges your agent to run `marrow ingest`. That command only lists your
+README and `docs/`; the agent reads them and saves what is durable. Marrow runs no model itself, so
+the quality of the result is your agent's. Any time, run **`/marrow-save`** to
 preserve the decisions and discoveries worth carrying forward.
 
 ## Using Cursor, Codex, or other MCP agents
 
-The automatic hooks are Claude Code specific, but any MCP agent gets the full memory toolset. Register
-the server for every Claude Code project:
-```bash
-claude mcp add marrow -s user -- marrow-mcp --root .
+The automatic hooks are Claude Code specific. Any other MCP agent gets the memory tools and nothing
+automatic: it has to call `mem_bootstrap` and `mem_write` itself, so add that to its rules file.
+`marrow setup` registers Codex when it finds it. For Cursor or anything else, add the server by hand,
+for example in `.cursor/mcp.json`:
+```json
+{ "mcpServers": { "marrow": { "command": "marrow-mcp", "args": ["--root", "."] } } }
 ```
-For one project, add the same server to `.mcp.json` (Claude Code), `.cursor/mcp.json` (Cursor), or your
-Codex TOML.
 
 ## Semantic search
 
-Builds that ship with the local embedding model (the `marrow-semantic` formula, and the Windows and
-`install.sh` builds) use **meaning-based** recall by default, so a note about "JWT" is found by
-searching "login security". The plain `marrow` formula is keyword-only and smaller:
+Search is keyword (BM25) unless your build includes the local embedding model. The macOS and Linux
+binaries from `install.sh` and the plain `marrow` formula do not; the Windows build and the
+`marrow-semantic` formula do:
 ```bash
 brew install aryawidjaja/marrow/marrow-semantic   # multilingual, downloads a small model on first use
 ```
-`marrow status` shows the mode; `marrow embed none` switches back, `marrow embed fastembed` switches on. Semantic search also powers the
-"related meaning" links in the dashboard graph.
+With it, a note about "JWT" can be found by searching "login security". `marrow status` shows which
+mode you are actually in; `marrow embed fastembed` switches semantic on and `marrow embed none`
+switches it off. The "related meaning" links in the dashboard graph need it too.
 
 ## CLI
 

@@ -7,14 +7,18 @@ use serde::{Deserialize, Serialize};
 pub struct EmbeddingConfig {
     /// Backend: "none" | "hash" | "http" | "fastembed".
     pub provider: String,
-    /// Model name (backend-specific).
+    /// Model name (backend-specific). For `fastembed` the default is `multilingual-e5-small`;
+    /// see `embed_fastembed` for the supported names (`bge-m3` is a legacy alias of the default).
     pub model: String,
     /// Endpoint for the "http" provider.
     pub url: String,
-    /// Embedding dimension.
+    /// Embedding dimension for the `hash` and `http` providers (`fastembed` reports its model's own).
     pub dim: usize,
     /// Default hybrid weight (0 = keyword only, 1 = semantic only).
     pub default_weight: f64,
+    /// Cosine a semantic-only search hit must reach. Unset uses the model's own default floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_similarity: Option<f64>,
 }
 
 /// The backend a fresh store starts on: the real semantic model when this build has it compiled
@@ -32,10 +36,11 @@ impl Default for EmbeddingConfig {
     fn default() -> Self {
         EmbeddingConfig {
             provider: default_provider().to_string(),
-            model: "bge-m3".to_string(),
+            model: "multilingual-e5-small".to_string(),
             url: "http://localhost:8080/v1/embeddings".to_string(),
             dim: 256,
             default_weight: 0.5,
+            min_similarity: None,
         }
     }
 }

@@ -55,6 +55,7 @@ impl Hub {
             return PathBuf::from(h);
         }
         std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".marrow")
@@ -75,17 +76,33 @@ impl Hub {
     pub fn open() -> Result<Hub, Error> {
         let home = Self::home();
         fs::create_dir_all(&home).map_err(|e| Error::Io(e.to_string()))?;
-        let registry = fs::read_to_string(home.join("registry.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let registry = read_registry(&home);
         Ok(Hub { home, registry })
     }
 
-    fn save(&self) -> Result<(), Error> {
+    /// Apply one change to the registry under an exclusive lock, re-reading it first, then replace
+    /// the file atomically: two processes registering at once can't drop each other's entries,
+    /// and a crash mid-write can't leave a torn registry.
+    fn update<T>(&mut self, change: impl FnOnce(&mut Registry) -> T) -> Result<T, Error> {
+        use std::io::Write;
+        let io = |e: std::io::Error| Error::Io(e.to_string());
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.home.join("registry.lock"))
+            .map_err(io)?;
+        lock.lock().map_err(io)?;
+        self.registry = read_registry(&self.home);
+        let out = change(&mut self.registry);
         let json =
             serde_json::to_string_pretty(&self.registry).map_err(|e| Error::Io(e.to_string()))?;
-        fs::write(self.home.join("registry.json"), json).map_err(|e| Error::Io(e.to_string()))
+        let tmp = self.home.join("registry.json.tmp");
+        let mut f = fs::File::create(&tmp).map_err(io)?;
+        f.write_all(json.as_bytes()).map_err(io)?;
+        f.sync_all().map_err(io)?;
+        fs::rename(&tmp, self.home.join("registry.json")).map_err(io)?;
+        Ok(out)
     }
 
     /// The shared core store, where memory about the user (or any cross-project fact) lives. It is
@@ -114,24 +131,23 @@ impl Hub {
             name,
             root: root.clone(),
         };
-        self.registry.projects.retain(|p| p.root != root);
-        self.registry.projects.push(project.clone());
-        self.save()?;
+        let entry = project.clone();
+        self.update(|r| {
+            r.projects.retain(|p| p.root != root);
+            r.projects.push(entry);
+        })?;
         Ok(project)
     }
 
     /// Drop a project from the hive by name or root path. Returns whether anything was removed.
     pub fn forget(&mut self, key: &str) -> Result<bool, Error> {
-        let before = self.registry.projects.len();
         let key_path = Path::new(key).canonicalize().ok();
-        self.registry
-            .projects
-            .retain(|p| p.name != key && Some(&p.root) != key_path.as_ref());
-        let removed = self.registry.projects.len() != before;
-        if removed {
-            self.save()?;
-        }
-        Ok(removed)
+        self.update(|r| {
+            let before = r.projects.len();
+            r.projects
+                .retain(|p| p.name != key && Some(&p.root) != key_path.as_ref());
+            r.projects.len() != before
+        })
     }
 
     /// Registered projects whose store still exists on disk (dead roots are skipped, not pruned —
@@ -228,6 +244,13 @@ impl Hub {
     }
 }
 
+fn read_registry(home: &Path) -> Registry {
+    fs::read_to_string(home.join("registry.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +282,7 @@ mod tests {
                 created_at: String::new(),
                 updated_at: String::new(),
                 hmac: None,
+                ..Default::default()
             },
             body: body.into(),
         }
@@ -348,6 +372,32 @@ mod tests {
         assert_eq!(hub.projects().len(), 1);
         assert!(hub.forget("p1").unwrap());
         assert_eq!(hub.projects().len(), 0);
+        std::env::remove_var("MARROW_HUB");
+    }
+
+    #[test]
+    fn concurrent_registrations_are_all_kept() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let (_hub, dir) = isolated_hub();
+        let roots: Vec<PathBuf> = (0..8)
+            .map(|i| {
+                let root = dir.path().join(format!("p{i}"));
+                Store::init(&root).unwrap();
+                root
+            })
+            .collect();
+        let threads: Vec<_> = roots
+            .into_iter()
+            .map(|root| {
+                // Each thread holds its own soon-stale snapshot, as separate processes do.
+                let mut hub = Hub::open().unwrap();
+                std::thread::spawn(move || hub.register(&root, None).unwrap())
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(Hub::open().unwrap().projects().len(), 8);
         std::env::remove_var("MARROW_HUB");
     }
 

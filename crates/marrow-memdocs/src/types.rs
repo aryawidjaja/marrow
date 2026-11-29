@@ -69,7 +69,7 @@ pub struct Decay {
 }
 
 /// Who wrote the memory and from what sources.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
     pub written_by: String,
     /// The model that wrote it, e.g. `claude-opus-4-8`. Self-reported: the MCP handshake names the
@@ -80,6 +80,26 @@ pub struct Provenance {
     pub session_id: Option<String>,
     #[serde(default)]
     pub sources: Vec<String>,
+}
+
+/// Who may see a memory. A memory without the field predates visibility and behaves as `Team`: it
+/// was already visible to whoever could open the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    /// The owner only (plus anyone in `grants`).
+    Private,
+    /// Everyone who can open the store or space.
+    Team,
+}
+
+/// An explicit read grant on one memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub principal: String,
+    /// RFC3339; the grant stops applying after it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub expires_at: Option<String>,
 }
 
 fn default_confidence() -> f64 {
@@ -118,10 +138,83 @@ pub struct Frontmatter {
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub hmac: Option<String>,
+    /// RFC3339: when this became true. Informational; recall does not hide future-dated memories.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub valid_from: Option<String>,
+    /// RFC3339: when this stopped being true. Default recall hides it once this is in the past.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub valid_to: Option<String>,
+    /// Forward pointer to the memory that replaced this one (the inverse of `supersedes`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub superseded_by: Option<String>,
+    /// Questions this memory answers, written by the agent. Indexed for search and embedding so
+    /// the body can stay verbatim; never shown in place of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<String>,
+    /// Other names for the thing remembered (`authn`, `login`). Indexed like `questions`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// Ed25519 signature (hex) over the canonical bytes, by `signer`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub signature: Option<String>,
+    /// The signer's Ed25519 public key (hex).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub signer: Option<String>,
+    /// The principal that owns this memory (`ed25519:<hex>` locally, a token name on a server).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub owner: Option<String>,
+    /// `None` = written before visibility existed, treated as `Team`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub visibility: Option<Visibility>,
+    /// Principals the owner granted read access to, beyond `visibility`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<Grant>,
+}
+
+impl Frontmatter {
+    /// The effective visibility: a memory without the field is `Team`.
+    pub fn visibility(&self) -> Visibility {
+        self.visibility.unwrap_or(Visibility::Team)
+    }
+}
+
+/// An empty active fact. Lets callers build a memory with `..Frontmatter::default()` so adding an
+/// optional field never breaks them again.
+impl Default for Frontmatter {
+    fn default() -> Self {
+        Frontmatter {
+            id: String::new(),
+            kind: MemoryKind::Fact,
+            status: Status::Active,
+            topic: None,
+            area: None,
+            scope: Scope::default(),
+            refs: Vec::new(),
+            code_anchors: Vec::new(),
+            confidence: default_confidence(),
+            decay: None,
+            provenance: Provenance::default(),
+            supersedes: Vec::new(),
+            tags: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            hmac: None,
+            valid_from: None,
+            valid_to: None,
+            superseded_by: None,
+            questions: Vec::new(),
+            aliases: Vec::new(),
+            signature: None,
+            signer: None,
+            owner: None,
+            visibility: None,
+            grants: Vec::new(),
+        }
+    }
 }
 
 /// A full memory document: typed frontmatter plus a markdown body.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Memory {
     pub frontmatter: Frontmatter,
     pub body: String,

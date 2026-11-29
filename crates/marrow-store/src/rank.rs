@@ -1,8 +1,10 @@
 //! Deterministic, embedding-free relevance re-scoring of keyword candidates.
 //!
 //! Candidates arrive already ordered by full-text bm25 (see [`crate::index::search`]). This module
-//! layers a topic-tier boost on top and stably reorders: a strong `topic` match rises above a
-//! merely body-relevant one, while everything with no topic signal keeps its incoming bm25 order.
+//! layers a topic-tier boost on top and stably reorders: a topic that names every content word of
+//! the query rises above a merely body-relevant memory, while everything else keeps its incoming
+//! bm25 order. Matching is by word (with simple stems), never by raw substring, and ignores
+//! function words.
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,37 +15,58 @@ const PREFIX: f64 = 100.0;
 const SUBSTRING: f64 = 1.0;
 const AREA_TAG: f64 = 0.5;
 
-/// Split a query into lowercased, deduped, order-preserving terms (alphanumeric runs).
-fn terms(query: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for t in query
-        .split(|c: char| !c.is_alphanumeric())
+/// Function words that carry no topic signal. Matching them against topics ("in" inside
+/// "login", "do" inside "docs") reshuffled every natural-language query at random.
+const STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "did", "do", "does", "for", "from",
+    "has", "have", "how", "i", "if", "in", "is", "it", "its", "of", "on", "or", "our", "should",
+    "so", "that", "the", "their", "them", "there", "they", "this", "to", "us", "was", "we", "were",
+    "what", "when", "where", "which", "who", "why", "will", "with", "would", "you", "your",
+];
+
+/// Lowercased alphanumeric words.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .map(str::to_lowercase)
-    {
-        if seen.insert(t.clone()) {
-            out.push(t);
-        }
-    }
-    out
+        .collect()
 }
 
-/// IDF per term over the candidate set: `ln(1 + N/(1+df))`, df = #candidates whose topic contains t.
+/// Split a query into lowercased, deduped, order-preserving content terms.
+fn terms(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    words(query)
+        .into_iter()
+        .filter(|t| !STOPWORDS.contains(&t.as_str()) && seen.insert(t.clone()))
+        .collect()
+}
+
+/// A term names a word when they are equal or one is a stem of the other ("session" /
+/// "sessions"); stems need four characters so short words never match by accident.
+fn names(term: &str, word: &str) -> bool {
+    term == word
+        || (term.len() >= 4 && word.starts_with(term))
+        || (word.len() >= 4 && term.starts_with(word))
+}
+
+/// IDF per term over the candidate set: `ln(1 + N/(1+df))`, df = #candidates whose topic names t.
 fn idf(rows: &[IndexRow], terms: &[String]) -> HashMap<String, f64> {
     let n = rows.len().max(1) as f64;
-    let mut df: HashMap<String, usize> = terms.iter().map(|t| (t.clone(), 0)).collect();
+    let mut df: HashMap<&str, usize> = HashMap::new();
     for r in rows {
-        let topic = r.topic.to_lowercase();
+        let topic = words(&r.topic);
         for t in terms {
-            if topic.contains(t.as_str()) {
-                *df.get_mut(t).unwrap() += 1;
+            if topic.iter().any(|w| names(t, w)) {
+                *df.entry(t.as_str()).or_default() += 1;
             }
         }
     }
     terms
         .iter()
-        .map(|t| (t.clone(), (1.0 + n / (1.0 + df[t] as f64)).ln()))
+        .map(|t| {
+            let d = df.get(t.as_str()).copied().unwrap_or(0) as f64;
+            (t.clone(), (1.0 + n / (1.0 + d)).ln())
+        })
         .collect()
 }
 
@@ -52,20 +75,22 @@ fn topic_boost(row: &IndexRow, terms: &[String], idf: &HashMap<String, f64>) -> 
     if terms.is_empty() {
         return 0.0;
     }
-    let topic = row.topic.to_lowercase();
+    let topic = words(&row.topic);
+    if topic.is_empty() {
+        return 0.0;
+    }
     let area = row.area.to_lowercase();
     let tags = row.tags.to_lowercase();
-    let joined = terms.join(" ");
     let idf_max = terms
         .iter()
         .map(|t| idf.get(t).copied().unwrap_or(1.0))
         .fold(1.0_f64, f64::max);
 
     let mut score = 0.0;
-    // Whole-query tier: the full query equals/prefixes the topic.
-    if topic == joined {
+    // Whole-query tier: the query's terms are the topic, or open it.
+    if topic == terms {
         score += EXACT * 10.0 * idf_max;
-    } else if topic.starts_with(&joined) {
+    } else if topic.len() > terms.len() && topic[..terms.len()] == *terms {
         score += PREFIX * 10.0 * idf_max;
     }
 
@@ -73,14 +98,14 @@ fn topic_boost(row: &IndexRow, terms: &[String], idf: &HashMap<String, f64>) -> 
     let mut tiered = 0.0;
     for t in terms {
         let w = idf.get(t).copied().unwrap_or(1.0);
-        // Strongest tier per term: exact > prefix > substring (take one only).
-        if topic == *t {
+        // Strongest tier per term: exact > prefix > word (take one only).
+        if topic.len() == 1 && topic[0] == *t {
             tiered += EXACT * w;
             matched += 1;
-        } else if topic.starts_with(t.as_str()) {
+        } else if names(t, &topic[0]) {
             tiered += PREFIX * w;
             matched += 1;
-        } else if topic.contains(t.as_str()) {
+        } else if topic.iter().any(|word| names(t, word)) {
             score += SUBSTRING * w;
             matched += 1;
         }
@@ -98,10 +123,21 @@ fn topic_boost(row: &IndexRow, terms: &[String], idf: &HashMap<String, f64>) -> 
 pub fn rerank(rows: Vec<IndexRow>, query: &str) -> Vec<IndexRow> {
     let terms = terms(query);
     let idf = idf(&rows, &terms);
-    // Per-row (topic_boost, topic_char_len) key.
+    // Per-row (topic_boost, topic_char_len) key. Only a topic that names EVERY content term of the
+    // query may jump the bm25 order: a partial topic overlap is weaker evidence than the body
+    // ranking, and letting it dominate cut recall@5 from 0.90 to 0.64 on MarrowBench.
     let keys: Vec<(f64, usize)> = rows
         .iter()
-        .map(|r| (topic_boost(r, &terms, &idf), r.topic.chars().count()))
+        .map(|r| {
+            let topic = words(&r.topic);
+            let covered = terms.iter().all(|t| topic.iter().any(|w| names(t, w)));
+            let boost = if covered {
+                topic_boost(r, &terms, &idf)
+            } else {
+                0.0
+            };
+            (boost, r.topic.chars().count())
+        })
         .collect();
     // Stable sort of indices by (-boost, topic_len); equal keys retain bm25 order.
     let mut idx: Vec<usize> = (0..rows.len()).collect();
@@ -144,6 +180,7 @@ mod tests {
             path: String::new(),
             body: String::new(),
             doc: String::new(),
+            ..IndexRow::default()
         }
     }
 
