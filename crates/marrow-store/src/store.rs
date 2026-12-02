@@ -478,7 +478,7 @@ impl Store {
     }
 
     /// Relative path (within `memory/`) for a memory: `<kind>/<id>.md`.
-    fn rel_path(&self, memory: &Memory) -> String {
+    fn rel_path(memory: &Memory) -> String {
         format!(
             "{}/{}.md",
             kind_str(memory.frontmatter.kind),
@@ -506,18 +506,16 @@ impl Store {
     /// Sign with this device's Ed25519 identity (and the shared HMAC when configured). The signer
     /// is set first because the signed bytes cover it.
     pub(crate) fn sign(&self, memory: &mut Memory) -> Result<(), Error> {
-        let identity = self.identity();
-        if let Some(id) = identity {
-            memory.frontmatter.signer = Some(id.public_key_hex());
-        }
-        if self.config.sign {
-            let key = self.key.as_ref().ok_or(Error::Unsigned)?;
-            memory.frontmatter.hmac = Some(integrity::sign(memory, key));
-        }
-        if let Some(id) = identity {
-            memory.frontmatter.signature = Some(id.sign_memory(memory));
-        }
+        sign_with(self.identity(), self.hmac_key()?, memory);
         Ok(())
+    }
+
+    /// The shared HMAC key when signing is configured; an error if it is configured without one.
+    fn hmac_key(&self) -> Result<Option<&[u8]>, Error> {
+        if !self.config.sign {
+            return Ok(None);
+        }
+        self.key.as_deref().map(Some).ok_or(Error::Unsigned)
     }
 
     /// A new memory belongs to whoever writes it and starts private; an existing one keeps both.
@@ -578,7 +576,7 @@ impl Store {
 
     pub(crate) fn pending(&self, memory: &Memory) -> Pending {
         Pending {
-            rel: self.rel_path(memory),
+            rel: Self::rel_path(memory),
             vector: self.plan_vector(memory),
             memory: memory.clone(),
         }
@@ -643,12 +641,15 @@ impl Store {
     /// memory's id is derived from its first `provenance.sources` entry, so re-importing the same
     /// source is a no-op. New memories are team-visible and owned by this handle's principal unless
     /// set. No per-row ledger event (the caller logs one summary), no consolidation counter bump,
-    /// no embedding: the rows are left for [`Store::embed_pending`] to embed in batches. The
-    /// markdown export is written without fsync (an interrupted import is simply re-run). Returns
-    /// how many were new.
+    /// no embedding: the rows are left for [`Store::embed_pending`] to embed in batches. Signing
+    /// and the markdown export run on worker threads, the export alongside the transaction and
+    /// without fsync. Returns how many were new.
+    // ponytail: if the transaction fails after the export, the files are ahead of the rows until
+    // the import is re-run (it converges); `commit` is the path with all-or-nothing exports.
     pub fn import(&self, memories: &mut [Memory]) -> Result<usize, Error> {
         let owner = self.principal();
-        let mut rows = Vec::with_capacity(memories.len());
+        let mut seen = std::collections::HashSet::new();
+        let mut fresh: Vec<&mut Memory> = Vec::new();
         for m in memories.iter_mut() {
             let source = m.frontmatter.provenance.sources.first().ok_or_else(|| {
                 Error::Invalid(vec![Violation {
@@ -656,34 +657,65 @@ impl Store {
                     message: "an imported memory needs a source id".into(),
                 }])
             })?;
-            m.frontmatter.id = format!("imp_{}", hex::encode(&Sha256::digest(source)[..12]));
+            let id = format!("imp_{}", hex::encode(&Sha256::digest(source)[..12]));
+            if !seen.insert(id.clone()) || index::path_of(&self.conn, &id)?.is_some() {
+                continue;
+            }
+            m.frontmatter.id = id;
             m.frontmatter.owner.get_or_insert_with(|| owner.clone());
             m.frontmatter.visibility.get_or_insert(Visibility::Team);
             self.stamp(m)?;
-            self.sign(m)?;
-            rows.push(row_of(m, &self.rel_path(m)));
+            fresh.push(m);
         }
-        let mut fresh = Vec::with_capacity(rows.len());
-        {
-            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-            for row in rows {
-                if index::path_of(&tx, &row.id)?.is_none() {
-                    index::upsert(&tx, &row)?;
-                    fresh.push(row);
-                }
-            }
-            tx.commit()?;
-        }
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+        let per = fresh.len().div_ceil(threads).max(1);
+        let (identity, hmac) = (self.identity(), self.hmac_key()?);
+        let rows: Vec<IndexRow> = std::thread::scope(|s| {
+            let jobs: Vec<_> = fresh
+                .chunks_mut(per)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter_mut()
+                            .map(|m| {
+                                sign_with(identity, hmac, m);
+                                row_of(m, &Self::rel_path(m))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .flat_map(|j| j.join().expect("import signing thread panicked"))
+                .collect()
+        });
         let dir = self.memory_dir();
-        if let Some(row) = fresh.first() {
-            if let Some(parent) = dir.join(&row.path).parent() {
-                fs::create_dir_all(parent)?;
+        let parents: std::collections::HashSet<_> =
+            rows.iter().filter_map(|r| dir.join(&r.path).parent().map(Path::to_path_buf)).collect();
+        for parent in parents {
+            fs::create_dir_all(parent)?;
+        }
+        std::thread::scope(|s| {
+            let writers: Vec<_> = rows
+                .chunks(per)
+                .map(|chunk| {
+                    let dir = &dir;
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .try_for_each(|r| fs::write(dir.join(&r.path), &r.doc))
+                    })
+                })
+                .collect();
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let added = index::bulk_insert(&tx, &rows)?;
+            tx.commit()?;
+            for w in writers {
+                w.join()
+                    .map_err(|_| Error::Io("import export thread panicked".into()))??;
             }
-        }
-        for row in &fresh {
-            fs::write(dir.join(&row.path), &row.doc)?;
-        }
-        Ok(fresh.len())
+            Ok(added)
+        })
     }
 
     /// Validate, sign, persist in one transaction, export, and audit a memory. Returns its id.
@@ -1605,6 +1637,19 @@ fn row_of(memory: &Memory, rel: &str) -> IndexRow {
                 )
             })
             .collect(),
+    }
+}
+
+/// See [`Store::sign`]: Ed25519 by `identity`, plus the HMAC when `hmac` is set.
+fn sign_with(identity: Option<&Identity>, hmac: Option<&[u8]>, memory: &mut Memory) {
+    if let Some(id) = identity {
+        memory.frontmatter.signer = Some(id.public_key_hex());
+    }
+    if let Some(key) = hmac {
+        memory.frontmatter.hmac = Some(integrity::sign(memory, key));
+    }
+    if let Some(id) = identity {
+        memory.frontmatter.signature = Some(id.sign_memory(memory));
     }
 }
 

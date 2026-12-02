@@ -67,7 +67,11 @@ pub fn configure(conn: &Connection) -> rusqlite::Result<()> {
     // WAL survives a crash mid-write and lets readers proceed while one process writes; NORMAL is
     // durable across application crashes (only an OS crash can lose the last commits).
     conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
-    conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;")
+    // A 64 MB page-cache ceiling (default 2 MB) keeps a bulk import's transaction from spilling
+    // pages to the WAL mid-write; it is a cap, not an allocation.
+    conn.execute_batch(
+        "PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;",
+    )
 }
 
 const MEMORIES_DDL: &str = "CREATE TABLE IF NOT EXISTS memories (
@@ -416,6 +420,35 @@ pub fn upsert(conn: &Connection, row: &IndexRow) -> rusqlite::Result<()> {
         stmt.execute(params![principal, row.id, row.owner, expires_at])?;
     }
     Ok(())
+}
+
+/// Insert the rows whose id is not indexed yet, returning how many. Run inside a transaction: the
+/// per-row FTS trigger is suspended and the new rows are full-text indexed in one statement, since
+/// FTS5 flushes its pending terms at every statement savepoint (~6x slower per row).
+pub fn bulk_insert(conn: &Connection, rows: &[IndexRow]) -> rusqlite::Result<usize> {
+    let trigger: String = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'memories_ai'",
+        [],
+        |r| r.get(0),
+    )?;
+    conn.execute_batch("DROP TRIGGER memories_ai")?;
+    let before: i64 = conn.query_row("SELECT COALESCE(MAX(rid), 0) FROM memories", [], |r| {
+        r.get(0)
+    })?;
+    let mut added = 0;
+    for row in rows {
+        if path_of(conn, &row.id)?.is_none() {
+            upsert(conn, row)?;
+            added += 1;
+        }
+    }
+    conn.execute(
+        "INSERT INTO memories_fts(rowid, topic, body, tags, questions, aliases)
+         SELECT rid, topic, body, tags, questions, aliases FROM memories WHERE rid > ?1",
+        [before],
+    )?;
+    conn.execute_batch(&trigger)?;
+    Ok(added)
 }
 
 /// Remove a memory's row, embedding, and recall count.
