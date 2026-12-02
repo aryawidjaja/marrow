@@ -182,8 +182,10 @@ mod tests {
         let cmd = v["hooks"]["SessionStart"][1]["hooks"][0]["command"]
             .as_str()
             .unwrap();
+        // Built the same way as the product (Windows joins with `\` and adds `.exe`).
+        let bin = Path::new("/opt/bin").join(format!("marrow{}", std::env::consts::EXE_SUFFIX));
         assert!(
-            cmd.contains("/opt/bin/marrow")
+            cmd.contains(&*bin.to_string_lossy())
                 && cmd.ends_with("session register --vendor codex --stdin")
         );
         assert!(merge("[1]", "").is_none());
