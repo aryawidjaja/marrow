@@ -740,8 +740,10 @@ fn provenance(store: &Store, id: &str) -> Response {
 /// Run the dashboard server until the process is killed. With `root = None` it opens centralized:
 /// the hive and any registered project, no single served store.
 pub fn serve(root: Option<PathBuf>, addr: &str) -> Result<(), String> {
-    let server = tiny_http::Server::http(addr).map_err(|e| e.to_string())?;
+    // Token first, then the port: a client that connects the moment the port opens must find
+    // this launch's token on disk, never a stale or missing one.
     let token: std::sync::Arc<str> = launch_token()?.into();
+    let server = tiny_http::Server::http(addr).map_err(|e| e.to_string())?;
     match &root {
         Some(r) => println!(
             "Marrow dashboard on http://{addr}/#t={token}  (store: {})",
