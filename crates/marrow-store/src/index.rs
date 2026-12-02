@@ -68,9 +68,12 @@ pub fn configure(conn: &Connection) -> rusqlite::Result<()> {
     // durable across application crashes (only an OS crash can lose the last commits).
     conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
     // A 64 MB page-cache ceiling (default 2 MB) keeps a bulk import's transaction from spilling
-    // pages to the WAL mid-write; it is a cap, not an allocation.
+    // pages to the WAL mid-write; it is a cap, not an allocation. Memory-mapped reads let a
+    // short-lived process (every CLI call) read a large store from the OS cache without a syscall
+    // per page.
     conn.execute_batch(
-        "PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;",
+        "PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;
+         PRAGMA mmap_size=1073741824;",
     )
 }
 
@@ -702,11 +705,16 @@ pub fn search(
         .map(|c| format!("m.{c}"))
         .collect::<Vec<_>>()
         .join(",");
+    // Two phases: rank and filter on the row keys alone, then load the full rows of the top `pool`.
+    // A common word matches most of a large store; carrying every match's whole row (with its
+    // document) through the sort would copy the store.
     let sql = format!(
-        "SELECT {cols} FROM memories m \
-         JOIN (SELECT rowid AS frid, bm25(memories_fts) AS score FROM memories_fts \
-               WHERE memories_fts MATCH ?) f ON f.frid = m.rid \
-         {where_sql} ORDER BY f.score LIMIT {pool}"
+        "SELECT {cols} FROM memories m JOIN ( \
+           SELECT m.rid AS hit, f.score AS score FROM memories m \
+           JOIN (SELECT rowid AS frid, bm25(memories_fts) AS score FROM memories_fts \
+                 WHERE memories_fts MATCH ?) f ON f.frid = m.rid \
+           {where_sql} ORDER BY f.score LIMIT {pool} \
+         ) top ON top.hit = m.rid ORDER BY top.score"
     );
     let mut stmt = conn.prepare(&sql)?;
     let params = rusqlite::params_from_iter(binds.iter());
