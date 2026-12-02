@@ -1669,6 +1669,9 @@ mod tests {
         assert!(memory <= 3100, "memory tool schemas are {memory} bytes");
     }
 
+    // Windows cannot rename a SQLite file another handle has open, so the case this covers (the
+    // index replaced underneath a live server) cannot happen there.
+    #[cfg(unix)]
     #[test]
     fn one_store_is_reused_until_it_changes_on_disk() {
         let dir = seeded(1);
