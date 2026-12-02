@@ -690,8 +690,10 @@ impl Store {
                 .collect()
         });
         let dir = self.memory_dir();
-        let parents: std::collections::HashSet<_> =
-            rows.iter().filter_map(|r| dir.join(&r.path).parent().map(Path::to_path_buf)).collect();
+        let parents: std::collections::HashSet<_> = rows
+            .iter()
+            .filter_map(|r| dir.join(&r.path).parent().map(Path::to_path_buf))
+            .collect();
         for parent in parents {
             fs::create_dir_all(parent)?;
         }

@@ -251,7 +251,11 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<i64> {
     }
     // v2 -> v3: ownership and visibility. Existing rows were visible to every reader, so they are
     // `team`; the old global unique index gives way to the per-domain pair.
-    for (col, default) in [("owner", "''"), ("visibility", "'team'"), ("valid_from", "''")] {
+    for (col, default) in [
+        ("owner", "''"),
+        ("visibility", "'team'"),
+        ("valid_from", "''"),
+    ] {
         if !has_column(&tx, "memories", col)? {
             tx.execute_batch(&format!(
                 "ALTER TABLE memories ADD COLUMN {col} TEXT NOT NULL DEFAULT {default}"
@@ -386,32 +390,32 @@ pub fn upsert(conn: &Connection, row: &IndexRow) -> rusqlite::Result<()> {
           owner=excluded.owner, visibility=excluded.visibility, valid_from=excluded.valid_from",
     )?
     .execute(params![
-            row.id,
-            row.kind,
-            row.status,
-            row.topic,
-            row.project_id,
-            row.confidence,
-            row.created_at,
-            row.updated_at,
-            row.expires_at,
-            row.tags,
-            row.path,
-            row.body,
-            row.area,
-            row.written_by,
-            row.model,
-            row.doc,
-            row.valid_to,
-            row.questions,
-            row.aliases,
-            row.owner,
-            if row.visibility.is_empty() {
-                "team"
-            } else {
-                row.visibility.as_str()
-            },
-            row.valid_from,
+        row.id,
+        row.kind,
+        row.status,
+        row.topic,
+        row.project_id,
+        row.confidence,
+        row.created_at,
+        row.updated_at,
+        row.expires_at,
+        row.tags,
+        row.path,
+        row.body,
+        row.area,
+        row.written_by,
+        row.model,
+        row.doc,
+        row.valid_to,
+        row.questions,
+        row.aliases,
+        row.owner,
+        if row.visibility.is_empty() {
+            "team"
+        } else {
+            row.visibility.as_str()
+        },
+        row.valid_from,
     ])?;
     conn.prepare_cached("DELETE FROM grants WHERE kind = 'id' AND target = ?1")?
         .execute(params![row.id])?;

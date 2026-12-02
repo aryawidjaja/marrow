@@ -808,3 +808,169 @@ fn departure_policy_is_visible_and_dry_run_until_applied() {
     assert!(kept.contains("expires_at:"), "{kept}");
     assert!(ok(root, &["history"]).contains("transfer"));
 }
+
+/// Three conversation turns, a day apart, as the benchmark harness sends them.
+fn turns_jsonl(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("turns.jsonl");
+    let line = |id: &str, day: u32, text: &str| {
+        serde_json::json!({
+            "id": id, "text": text, "occurred_at": format!("2024-04-{day:02}T12:00:00Z"),
+            "speaker": "Craig Baker", "role": "user", "title": "chat"
+        })
+        .to_string()
+    };
+    let body = [
+        line(
+            "1_s001_t0000",
+            1,
+            "My knee started hurting after the marathon.",
+        ),
+        line(
+            "1_s001_t0001",
+            2,
+            "The physio said my knee needs two weeks of rest.",
+        ),
+        String::new(),
+        line(
+            "1_s002_t0000",
+            3,
+            "Knee is fine now, back to running every morning.",
+        ),
+    ]
+    .join("\n");
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+fn search_json(root: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let mut full = vec!["search", "--json"];
+    full.extend_from_slice(args);
+    serde_json::from_str(&ok(root, &full)).unwrap()
+}
+
+#[test]
+fn import_is_idempotent_on_the_turn_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let file = turns_jsonl(root);
+    let file = file.to_str().unwrap();
+    assert_eq!(
+        ok(root, &["import", "--jsonl", file]).trim(),
+        "imported 3, skipped 0"
+    );
+    assert_eq!(
+        ok(root, &["import", "--jsonl", file]).trim(),
+        "imported 0, skipped 3"
+    );
+    assert_eq!(
+        search_json(root, &["knee"])["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(ok(root, &["history"]).contains("imported 3, skipped 0"));
+
+    std::fs::write(root.join("bad.jsonl"), "{\"text\": \"no id\"}\n").unwrap();
+    let e = err(
+        root,
+        &[
+            "import",
+            "--jsonl",
+            root.join("bad.jsonl").to_str().unwrap(),
+        ],
+    );
+    assert!(e.contains("line 1"), "{e}");
+}
+
+#[test]
+fn search_json_has_the_harness_shape_and_filters_by_as_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    ok(
+        root,
+        &["import", "--jsonl", turns_jsonl(root).to_str().unwrap()],
+    );
+
+    let all = search_json(root, &["--limit", "5", "knee"]);
+    assert!(all["asOf"].is_null());
+    let first = &all["results"][0];
+    assert_eq!(first["rank"], 1);
+    let content = first["content"].as_str().unwrap();
+    assert!(content.starts_with("Craig Baker (user): "), "{content}");
+    assert!(first["id"].as_str().unwrap().starts_with("imp_"));
+    let source = &first["sources"][0];
+    assert!(source["sourceId"].as_str().unwrap().starts_with("1_s00"));
+    assert_eq!(source["occurredAt"], first["occurredAt"]);
+    let used: u64 = all["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["content"].as_str().unwrap().chars().count().div_ceil(4) as u64)
+        .sum();
+    assert_eq!(all["usedEvidenceTokens"], used);
+
+    // Only turns that had happened by the as-of time, ranked within that slice.
+    let early = search_json(root, &["--as-of", "2024-04-02T12:00:00+00:00", "knee"]);
+    assert_eq!(early["asOf"], "2024-04-02T12:00:00Z");
+    let when: Vec<&str> = early["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["occurredAt"].as_str().unwrap())
+        .collect();
+    assert_eq!(when.len(), 2, "{when:?}");
+    assert!(
+        when.iter().all(|w| *w <= "2024-04-02T12:00:00Z"),
+        "{when:?}"
+    );
+}
+
+#[test]
+fn search_json_stops_before_the_token_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    ok(
+        root,
+        &["import", "--jsonl", turns_jsonl(root).to_str().unwrap()],
+    );
+    // Each turn costs ~17 tokens: 40 fits two, never part of a third; 5 fits none.
+    let two = search_json(root, &["--max-tokens", "40", "knee"]);
+    assert_eq!(two["results"].as_array().unwrap().len(), 2);
+    assert!(two["usedEvidenceTokens"].as_u64().unwrap() <= 40);
+    let none = search_json(root, &["--max-tokens", "5", "knee"]);
+    assert!(none["results"].as_array().unwrap().is_empty());
+    assert_eq!(none["usedEvidenceTokens"], 0);
+}
+
+#[test]
+fn imported_turns_embed_in_batches_and_the_vector_lane_honours_as_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    ok(root, &["embed", "hash"]);
+    let out = ok(
+        root,
+        &["import", "--jsonl", turns_jsonl(root).to_str().unwrap()],
+    );
+    assert!(out.contains("embedded 3"), "{out}");
+    let early = search_json(
+        root,
+        &[
+            "--weight",
+            "1",
+            "--as-of",
+            "2024-04-01T23:00:00Z",
+            "knee marathon",
+        ],
+    );
+    let results = early["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+    assert!(results
+        .iter()
+        .all(|r| r["occurredAt"].as_str().unwrap() <= "2024-04-01T23:00:00Z"));
+    assert!(ok(root, &["doctor"]).contains("Reindexed 3 mem(s); embedded 0"));
+}

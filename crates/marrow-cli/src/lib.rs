@@ -2084,7 +2084,8 @@ fn search_json(hits: &[Memory], filter: &FilterArgs) -> serde_json::Value {
     let mut used = 0;
     let mut results = Vec::new();
     for m in hits {
-        let cost = marrow_store::query::estimate_tokens(&m.body);
+        let content = m.body.trim_end();
+        let cost = marrow_store::query::estimate_tokens(content);
         if filter.max_tokens.is_some_and(|max| used + cost > max) {
             break;
         }
@@ -2094,7 +2095,7 @@ fn search_json(hits: &[Memory], filter: &FilterArgs) -> serde_json::Value {
         results.push(json!({
             "rank": results.len() + 1,
             "occurredAt": occurred,
-            "content": m.body,
+            "content": content,
             "id": fm.id,
             "sources": fm.provenance.sources.first()
                 .map(|s| vec![json!({"sourceId": s, "occurredAt": occurred})])
@@ -2109,7 +2110,11 @@ const IMPORT_BATCH: usize = 5000;
 
 /// `marrow import --jsonl FILE|-`: one fact per line, in batched transactions, then one ledger
 /// event and a batched embedding pass (when a backend is configured).
-fn import(root: &std::path::Path, path: &std::path::Path, out: &mut impl Write) -> Result<(), String> {
+fn import(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    out: &mut impl Write,
+) -> Result<(), String> {
     use std::io::BufRead;
     let store = open(root)?;
     let reader: Box<dyn BufRead> = if path.as_os_str() == "-" {
@@ -2137,7 +2142,11 @@ fn import(root: &std::path::Path, path: &std::path::Path, out: &mut impl Write) 
     fresh += store.import(&mut batch).map_err(|e| e.to_string())?;
     let summary = format!("imported {fresh}, skipped {}", total - fresh);
     store
-        .log_event("import", "cli", &format!("{summary} from {}", path.display()))
+        .log_event(
+            "import",
+            "cli",
+            &format!("{summary} from {}", path.display()),
+        )
         .map_err(|e| e.to_string())?;
     let embedded = store.embed_pending().map_err(|e| e.to_string())?;
     writeln!(out, "{summary}").ok();
@@ -2150,7 +2159,13 @@ fn import(root: &std::path::Path, path: &std::path::Path, out: &mut impl Write) 
 /// One JSONL turn as an (unsaved) fact: `"{speaker} ({role}): {text}"`, valid from `occurred_at`.
 fn turn_memory(line: &str) -> Result<Memory, String> {
     let v: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
-    let field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let field = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
     let (id, text) = (field("id"), field("text"));
     if id.is_empty() || text.is_empty() {
         return Err("needs non-empty \"id\" and \"text\"".into());
@@ -2161,7 +2176,15 @@ fn turn_memory(line: &str) -> Result<Memory, String> {
         (s, r) if s.is_empty() => format!("{r}: {text}"),
         (s, r) => format!("{s} ({r}): {text}"),
     };
-    let mut m = build_memory(MemoryKind::Fact, None, None, None, "import".into(), vec![], body);
+    let mut m = build_memory(
+        MemoryKind::Fact,
+        None,
+        None,
+        None,
+        "import".into(),
+        vec![],
+        body,
+    );
     m.frontmatter.provenance.sources = vec![id];
     let at = field("occurred_at");
     if !at.is_empty() {
