@@ -22,6 +22,10 @@ pub struct Query {
     /// RFC3339 (UTC, see [`crate::util::normalize_rfc3339`]): only memories valid from this moment
     /// or earlier. Applied inside every lane, before ranking.
     pub as_of: Option<String>,
+    /// Also return up to this many memories from just before and just after each hit, in
+    /// `valid_from` order and under the same filters: the surrounding turns of an imported
+    /// conversation, the way `grep -C` shows surrounding lines. 0 = hits only.
+    pub context: usize,
     /// Who is asking. Every lane admits only what this viewer may see; `None` is the store owner.
     /// A store with its own viewer ([`crate::Store::set_viewer`]) overrides this.
     pub viewer: Option<crate::team::Viewer>,

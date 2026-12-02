@@ -151,6 +151,7 @@ CREATE INDEX IF NOT EXISTS idx_memories_status_updated ON memories(status, updat
 CREATE INDEX IF NOT EXISTS idx_memories_project_status_kind_topic
     ON memories(project_id, status, kind, topic);
 CREATE INDEX IF NOT EXISTS idx_memories_status_area ON memories(status, area);
+CREATE INDEX IF NOT EXISTS idx_memories_valid_from ON memories(valid_from, rid);
 CREATE TABLE IF NOT EXISTS grants (
     principal TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -659,6 +660,30 @@ pub fn visible_one(
     let sql = format!("SELECT {COLS} FROM memories m WHERE m.id = ? AND {clause}");
     conn.query_row(&sql, rusqlite::params_from_iter(binds.iter()), row_from)
         .optional()
+}
+
+/// Up to `n` rows passing `q`'s filters just before (`before`) or after memory `id` in
+/// `valid_from` order (ties by insertion order), nearest first.
+pub fn adjacent(
+    conn: &Connection,
+    id: &str,
+    q: &Query,
+    now: &str,
+    before: bool,
+    n: usize,
+) -> rusqlite::Result<Vec<IndexRow>> {
+    let (where_sql, mut binds) = filters(q, now);
+    let (cmp, order) = if before { ("<", "DESC") } else { (">", "ASC") };
+    let join = if where_sql.is_empty() { "WHERE" } else { "AND" };
+    binds.push(id.to_string());
+    let sql = format!(
+        "SELECT {COLS} FROM memories m {where_sql} {join} (m.valid_from, m.rid) {cmp} \
+         (SELECT valid_from, rid FROM memories WHERE id = ?) \
+         ORDER BY m.valid_from {order}, m.rid {order} LIMIT {n}"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_from)?;
+    rows.collect()
 }
 
 /// Structured query.

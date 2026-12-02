@@ -17,14 +17,17 @@ pub fn rfc3339_after(secs: i64) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-/// Re-format an RFC3339 timestamp in UTC (`...Z`), so stored and queried times compare as strings.
-/// `None` if it does not parse.
-// ponytail: fractional seconds sort before `Z` as strings; whole-second timestamps compare exactly.
+/// Re-format an RFC3339 timestamp in UTC with a fixed nine-digit fraction
+/// (`2024-03-15T12:00:00.000000000Z`), so any two such times compare correctly as strings
+/// (plain RFC3339 drops a zero fraction and sorts `12:00:00Z` after `12:00:00.1Z`). `None` if it
+/// does not parse.
 pub fn normalize_rfc3339(ts: &str) -> Option<String> {
     OffsetDateTime::parse(ts.trim(), &Rfc3339)
         .ok()?
         .to_offset(time::UtcOffset::UTC)
-        .format(&Rfc3339)
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+        ))
         .ok()
 }
 

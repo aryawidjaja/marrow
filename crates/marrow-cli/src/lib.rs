@@ -598,6 +598,9 @@ pub struct FilterArgs {
     /// Only memories valid at or before this RFC3339 time.
     #[arg(long, value_parser = parse_rfc3339)]
     pub as_of: Option<String>,
+    /// Also return up to N memories from just before and after each hit (surrounding turns).
+    #[arg(long, default_value_t = 0)]
+    pub context: usize,
 }
 
 fn parse_rfc3339(s: &str) -> Result<String, String> {
@@ -618,6 +621,7 @@ impl FilterArgs {
             exclude_expired: !self.include_expired,
             hybrid_weight: self.weight,
             as_of: self.as_of.clone(),
+            context: self.context,
             viewer: None,
         }
     }

@@ -1419,6 +1419,7 @@ fn query_from(args: &Value) -> Query {
             .unwrap_or(false),
         hybrid_weight: args.get("weight").and_then(Value::as_f64),
         as_of: None,
+        context: 0,
         viewer: None,
     }
 }

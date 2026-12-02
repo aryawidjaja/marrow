@@ -914,7 +914,7 @@ fn search_json_has_the_harness_shape_and_filters_by_as_of() {
 
     // Only turns that had happened by the as-of time, ranked within that slice.
     let early = search_json(root, &["--as-of", "2024-04-02T12:00:00+00:00", "knee"]);
-    assert_eq!(early["asOf"], "2024-04-02T12:00:00Z");
+    assert_eq!(early["asOf"], "2024-04-02T12:00:00.000000000Z");
     let when: Vec<&str> = early["results"]
         .as_array()
         .unwrap()
@@ -923,7 +923,7 @@ fn search_json_has_the_harness_shape_and_filters_by_as_of() {
         .collect();
     assert_eq!(when.len(), 2, "{when:?}");
     assert!(
-        when.iter().all(|w| *w <= "2024-04-02T12:00:00Z"),
+        when.iter().all(|w| *w <= "2024-04-02T12:00:00.000000000Z"),
         "{when:?}"
     );
 }
@@ -966,6 +966,42 @@ fn search_json_packs_the_token_budget_greedily() {
     // The limit counts what was returned, not what was skipped.
     let one = search_json(root, &["--max-tokens", "40", "--limit", "1", "knee"]);
     assert_eq!(one["results"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn search_context_adds_the_surrounding_turns_in_time_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    ok(
+        root,
+        &["import", "--jsonl", turns_jsonl(root).to_str().unwrap()],
+    );
+    let sources = |args: &[&str]| -> Vec<String> {
+        search_json(root, args)["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["sources"][0]["sourceId"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(sources(&["physio"]), ["1_s001_t0001"]);
+    // The hit first, then the turn before it, then the turn after it.
+    assert_eq!(
+        sources(&["--context", "1", "physio"]),
+        ["1_s001_t0001", "1_s001_t0000", "1_s002_t0000"]
+    );
+    // Context honours the same filters as the hits: nothing after the as-of time.
+    assert_eq!(
+        sources(&[
+            "--context",
+            "1",
+            "--as-of",
+            "2024-04-02T12:00:00Z",
+            "physio"
+        ]),
+        ["1_s001_t0001", "1_s001_t0000"]
+    );
 }
 
 #[test]

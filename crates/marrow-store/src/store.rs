@@ -6,7 +6,7 @@
 //! export and the audit-ledger append follow its commit.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -1286,7 +1286,34 @@ impl Store {
                 None => rows.extend(index::visible_one(&self.conn, &id, &scoped, &now)?),
             }
         }
+        if q.context > 0 {
+            rows = self.with_context(rows, &scoped, q.context)?;
+        }
         self.load_budgeted(rows, q.max_tokens, q.limit)
+    }
+
+    /// Each row followed by up to `n` rows from just before it and `n` from just after it (see
+    /// [`Query::context`]), every row once, at its first place.
+    // ponytail: two indexed lookups per hit; batch them if a pool ever grows past a few hundred.
+    fn with_context(
+        &self,
+        rows: Vec<IndexRow>,
+        scope: &Query,
+        n: usize,
+    ) -> Result<Vec<IndexRow>, Error> {
+        let now = util::now_rfc3339();
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(rows.len() * 3);
+        for hit in rows {
+            let before = index::adjacent(&self.conn, &hit.id, scope, &now, true, n)?;
+            let after = index::adjacent(&self.conn, &hit.id, scope, &now, false, n)?;
+            for row in std::iter::once(hit).chain(before).chain(after) {
+                if seen.insert(row.id.clone()) {
+                    out.push(row);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The query's semantic lane: up to `SEMANTIC_TOP_K` memories nearest the query embedding inside
@@ -1621,10 +1648,11 @@ fn row_of(memory: &Memory, rel: &str) -> IndexRow {
         updated_at: fm.updated_at.clone(),
         expires_at,
         valid_to: fm.valid_to.clone().unwrap_or_default(),
-        valid_from: fm
-            .valid_from
-            .clone()
-            .unwrap_or_else(|| fm.created_at.clone()),
+        // Indexed in the sortable form `Query::as_of` and the context lookups compare against.
+        valid_from: {
+            let from = fm.valid_from.as_deref().unwrap_or(&fm.created_at);
+            util::normalize_rfc3339(from).unwrap_or_else(|| from.to_string())
+        },
         tags,
         path: rel.to_string(),
         body: memory.body.clone(),
