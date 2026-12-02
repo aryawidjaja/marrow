@@ -691,7 +691,8 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             let store = open(&cli.root)?;
             let mut q = filter.to_query();
             if json {
-                q.max_tokens = None; // budgeted below, strictly, on the content alone
+                // Packed below, strictly, on the content alone: take the whole ranked pool.
+                (q.max_tokens, q.limit) = (None, None);
             }
             let hits = store.search(&text, &q).map_err(|e| e.to_string())?;
             if json {
@@ -2079,15 +2080,19 @@ fn build_memory(
     }
 }
 
-/// The benchmark-harness search shape. Results stop before the content would exceed `--max-tokens`.
+/// The benchmark-harness search shape: hits packed greedily into `--max-tokens` (one that would
+/// overflow is skipped, smaller ones after it still fit), at most `--limit` of them.
 fn search_json(hits: &[Memory], filter: &FilterArgs) -> serde_json::Value {
     let mut used = 0;
     let mut results = Vec::new();
     for m in hits {
+        if filter.limit.is_some_and(|n| results.len() >= n) {
+            break;
+        }
         let content = m.body.trim_end();
         let cost = marrow_store::query::estimate_tokens(content);
         if filter.max_tokens.is_some_and(|max| used + cost > max) {
-            break;
+            continue;
         }
         used += cost;
         let fm = &m.frontmatter;

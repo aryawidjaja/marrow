@@ -929,7 +929,7 @@ fn search_json_has_the_harness_shape_and_filters_by_as_of() {
 }
 
 #[test]
-fn search_json_stops_before_the_token_budget() {
+fn search_json_packs_the_token_budget_greedily() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     ok(root, &["init"]);
@@ -944,6 +944,28 @@ fn search_json_stops_before_the_token_budget() {
     let none = search_json(root, &["--max-tokens", "5", "knee"]);
     assert!(none["results"].as_array().unwrap().is_empty());
     assert_eq!(none["usedEvidenceTokens"], 0);
+
+    // The best hit is too big for the budget: it is skipped and the smaller ones still fill it.
+    let long = format!(
+        "{{\"id\": \"1_s003_t0000\", \"text\": \"{}\"}}\n",
+        "knee pain again, ".repeat(30)
+    );
+    std::fs::write(root.join("long.jsonl"), long).unwrap();
+    ok(
+        root,
+        &[
+            "import",
+            "--jsonl",
+            root.join("long.jsonl").to_str().unwrap(),
+        ],
+    );
+    let top = search_json(root, &["knee"]);
+    assert_eq!(top["results"][0]["sources"][0]["sourceId"], "1_s003_t0000");
+    let packed = search_json(root, &["--max-tokens", "40", "knee"]);
+    assert_eq!(packed["results"].as_array().unwrap().len(), 2);
+    // The limit counts what was returned, not what was skipped.
+    let one = search_json(root, &["--max-tokens", "40", "--limit", "1", "knee"]);
+    assert_eq!(one["results"].as_array().unwrap().len(), 1);
 }
 
 #[test]

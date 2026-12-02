@@ -1001,7 +1001,7 @@ impl Store {
     /// Structured query, loading full memories under an optional token budget.
     pub fn query(&self, q: &Query) -> Result<Vec<Memory>, Error> {
         let rows = index::query(&self.conn, &self.scoped(q), &util::now_rfc3339())?;
-        self.load_budgeted(rows, q.max_tokens)
+        self.load_budgeted(rows, q.max_tokens, None)
     }
 
     /// Run `f` over the in-process vector index, loading it (one query) on first use and reloading
@@ -1269,7 +1269,9 @@ impl Store {
         };
 
         let mut fused = rrf(&keyword, &semantic, w);
-        if let Some(limit) = q.limit {
+        // Under a token budget the limit applies to what fits: an oversized hit is skipped, not
+        // counted, so the pool stays whole until packing.
+        if let (Some(limit), None) = (q.limit, q.max_tokens) {
             fused.truncate(limit);
         }
         let mut by_id: HashMap<String, IndexRow> = keyword_rows
@@ -1284,7 +1286,7 @@ impl Store {
                 None => rows.extend(index::visible_one(&self.conn, &id, &scoped, &now)?),
             }
         }
-        self.load_budgeted(rows, q.max_tokens)
+        self.load_budgeted(rows, q.max_tokens, q.limit)
     }
 
     /// The query's semantic lane: up to `SEMANTIC_TOP_K` memories nearest the query embedding inside
@@ -1315,21 +1317,26 @@ impl Store {
             .collect())
     }
 
+    /// Load `rows` in order, packing them greedily into `max_tokens`: a row that does not fit is
+    /// skipped and later, smaller rows still fill the budget. The first row is always returned.
+    /// At most `limit` rows.
     fn load_budgeted(
         &self,
         rows: Vec<IndexRow>,
         max_tokens: Option<usize>,
+        limit: Option<usize>,
     ) -> Result<Vec<Memory>, Error> {
         let mut out = Vec::new();
         let mut used = 0usize;
         for row in rows {
-            let memory = self.hydrate(&row)?;
-            let cost = estimate_tokens(&memory.body) + estimate_tokens(&row.topic);
-            if let Some(budget) = max_tokens {
-                if !out.is_empty() && used + cost > budget {
-                    break;
-                }
+            if limit.is_some_and(|n| out.len() >= n) {
+                break;
             }
+            let cost = estimate_tokens(&row.body) + estimate_tokens(&row.topic);
+            if max_tokens.is_some_and(|budget| !out.is_empty() && used + cost > budget) {
+                continue;
+            }
+            let memory = self.hydrate(&row)?;
             used += cost;
             out.push(memory);
         }
