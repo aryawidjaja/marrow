@@ -13,7 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::query::Query;
 
 /// Layout version stored in `PRAGMA user_version`. Bump with a migration step in [`init_schema`].
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Candidate pool fed to the topic-tier reranker. The SQL limit sits on this pool, never on the
 /// caller's `limit`, so a strong topic match at bm25 rank 9 can still surface in a top-5.
@@ -38,6 +38,8 @@ pub struct IndexRow {
     pub expires_at: String,
     /// RFC3339 end of validity ("" = open-ended). Default recall hides rows past it.
     pub valid_to: String,
+    /// RFC3339 start of validity: `valid_from`, else `created_at`. `Query::as_of` filters on it.
+    pub valid_from: String,
     pub tags: String,
     pub path: String,
     pub body: String,
@@ -91,7 +93,8 @@ const MEMORIES_DDL: &str = "CREATE TABLE IF NOT EXISTS memories (
     doc TEXT NOT NULL DEFAULT '',
     needs_embedding INTEGER NOT NULL DEFAULT 0,
     owner TEXT NOT NULL DEFAULT '',
-    visibility TEXT NOT NULL DEFAULT 'team'
+    visibility TEXT NOT NULL DEFAULT 'team',
+    valid_from TEXT NOT NULL DEFAULT ''
 );";
 
 const DERIVED_DDL: &str = "
@@ -241,7 +244,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<i64> {
     }
     // v2 -> v3: ownership and visibility. Existing rows were visible to every reader, so they are
     // `team`; the old global unique index gives way to the per-domain pair.
-    for (col, default) in [("owner", "''"), ("visibility", "'team'")] {
+    for (col, default) in [("owner", "''"), ("visibility", "'team'"), ("valid_from", "''")] {
         if !has_column(&tx, "memories", col)? {
             tx.execute_batch(&format!(
                 "ALTER TABLE memories ADD COLUMN {col} TEXT NOT NULL DEFAULT {default}"
@@ -255,7 +258,8 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<i64> {
     tx.execute_batch(DERIVED_DDL)?;
     tx.execute_batch(
         "INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');
-         DELETE FROM recalls WHERE id NOT IN (SELECT id FROM memories);",
+         DELETE FROM recalls WHERE id NOT IN (SELECT id FROM memories);
+         UPDATE memories SET valid_from = created_at WHERE valid_from = '';",
     )?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
@@ -358,12 +362,12 @@ pub fn decode_vec(dim: usize, blob: &[u8]) -> Option<Vec<f32>> {
 /// Insert or update a row; the FTS index follows through triggers. Upsert (not `REPLACE`) keeps the
 /// row's `rid`, so the FTS entry is updated in place.
 pub fn upsert(conn: &Connection, row: &IndexRow) -> rusqlite::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO memories
          (id, kind, status, topic, project_id, confidence, created_at, updated_at, expires_at,
           tags, path, body, area, written_by, model, doc, valid_to, questions, aliases,
-          owner, visibility)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+          owner, visibility, valid_from)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
          ON CONFLICT(id) DO UPDATE SET
           kind=excluded.kind, status=excluded.status, topic=excluded.topic,
           project_id=excluded.project_id, confidence=excluded.confidence,
@@ -372,8 +376,9 @@ pub fn upsert(conn: &Connection, row: &IndexRow) -> rusqlite::Result<()> {
           body=excluded.body, area=excluded.area, written_by=excluded.written_by,
           model=excluded.model, doc=excluded.doc, valid_to=excluded.valid_to,
           questions=excluded.questions, aliases=excluded.aliases,
-          owner=excluded.owner, visibility=excluded.visibility",
-        params![
+          owner=excluded.owner, visibility=excluded.visibility, valid_from=excluded.valid_from",
+    )?
+    .execute(params![
             row.id,
             row.kind,
             row.status,
@@ -399,13 +404,11 @@ pub fn upsert(conn: &Connection, row: &IndexRow) -> rusqlite::Result<()> {
             } else {
                 row.visibility.as_str()
             },
-        ],
-    )?;
-    conn.execute(
-        "DELETE FROM grants WHERE kind = 'id' AND target = ?1",
-        params![row.id],
-    )?;
-    let mut stmt = conn.prepare(
+            row.valid_from,
+    ])?;
+    conn.prepare_cached("DELETE FROM grants WHERE kind = 'id' AND target = ?1")?
+        .execute(params![row.id])?;
+    let mut stmt = conn.prepare_cached(
         "INSERT OR REPLACE INTO grants (principal, kind, target, owner, expires_at)
          VALUES (?1, 'id', ?2, ?3, ?4)",
     )?;
@@ -430,12 +433,9 @@ pub fn delete(conn: &Connection, id: &str) -> rusqlite::Result<()> {
 
 /// File path recorded for a memory id.
 pub fn path_of(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
-    conn.query_row(
-        "SELECT path FROM memories WHERE id = ?1",
-        params![id],
-        |r| r.get(0),
-    )
-    .optional()
+    conn.prepare_cached("SELECT path FROM memories WHERE id = ?1")?
+        .query_row(params![id], |r| r.get(0))
+        .optional()
 }
 
 /// Remove every row (used before a full reindex). Embeddings are kept: their `src` fingerprint lets
@@ -552,6 +552,10 @@ pub(crate) fn filters(q: &Query, now: &str) -> (String, Vec<String>) {
         binds.push(now.to_string());
         binds.push(now.to_string());
     }
+    if let Some(t) = &q.as_of {
+        clauses.push("valid_from <= ?".into());
+        binds.push(t.clone());
+    }
     if let Some((clause, more)) = visibility_clause(q, now) {
         clauses.push(clause);
         binds.extend(more);
@@ -564,7 +568,7 @@ pub(crate) fn filters(q: &Query, now: &str) -> (String, Vec<String>) {
     (where_sql, binds)
 }
 
-const COLS: &str = "id,kind,status,topic,project_id,confidence,created_at,updated_at,expires_at,tags,path,body,area,written_by,model,doc,valid_to,questions,aliases,owner,visibility";
+const COLS: &str = "id,kind,status,topic,project_id,confidence,created_at,updated_at,expires_at,tags,path,body,area,written_by,model,doc,valid_to,questions,aliases,owner,visibility,valid_from";
 
 fn row_from(r: &rusqlite::Row) -> rusqlite::Result<IndexRow> {
     Ok(IndexRow {
@@ -589,6 +593,7 @@ fn row_from(r: &rusqlite::Row) -> rusqlite::Result<IndexRow> {
         aliases: r.get(18)?,
         owner: r.get(19)?,
         visibility: r.get(20)?,
+        valid_from: r.get(21)?,
         grants: Vec::new(),
     })
 }

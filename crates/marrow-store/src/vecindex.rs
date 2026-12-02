@@ -23,6 +23,7 @@ pub(crate) struct VecMeta {
     pub confidence: f64,
     pub expires_at: String,
     pub valid_to: String,
+    pub valid_from: String,
     pub tags: String,
     pub owner: String,
     pub visibility: String,
@@ -38,6 +39,7 @@ impl VecMeta {
             confidence: row.confidence,
             expires_at: row.expires_at.clone(),
             valid_to: row.valid_to.clone(),
+            valid_from: row.valid_from.clone(),
             tags: row.tags.clone(),
             owner: row.owner.clone(),
             visibility: row.visibility.clone(),
@@ -53,6 +55,7 @@ impl VecMeta {
             && q.topic.as_ref().is_none_or(|t| &self.topic == t)
             && q.project_id.as_ref().is_none_or(|p| &self.project_id == p)
             && q.min_confidence.is_none_or(|c| self.confidence >= c)
+            && q.as_of.as_ref().is_none_or(|t| &self.valid_from <= t)
             && q.tag
                 .as_ref()
                 .is_none_or(|t| self.tags.contains(&format!(",{t},")))
@@ -93,7 +96,7 @@ impl VecIndex {
         let data_version = data_version(conn)?;
         let mut stmt = conn.prepare(
             "SELECT m.id, m.kind, m.status, m.topic, m.project_id, m.confidence, m.expires_at,
-                    m.valid_to, m.tags, e.dim, e.vec, m.owner, m.visibility
+                    m.valid_to, m.tags, e.dim, e.vec, m.owner, m.visibility, m.valid_from
              FROM embeddings e JOIN memories m ON m.id = e.id",
         )?;
         let mut loaded: Vec<(String, VecMeta, Vec<f32>)> = Vec::new();
@@ -109,6 +112,7 @@ impl VecIndex {
                 tags: r.get(8)?,
                 owner: r.get(11)?,
                 visibility: r.get(12)?,
+                valid_from: r.get(13)?,
             };
             let dim: i64 = r.get(9)?;
             let blob: Vec<u8> = r.get(10)?;

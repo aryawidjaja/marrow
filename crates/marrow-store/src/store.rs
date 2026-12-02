@@ -557,6 +557,20 @@ impl Store {
         }
     }
 
+    /// [`Store::plan_vector`] without running the model: keep a current vector, flag the rest.
+    fn plan_cached_vector(&self, memory: &Memory) -> VectorPlan {
+        let space = match self.embedder.get_or_init(|| build_embedder(&self.config)) {
+            EmbedSlot::Ready(e) => e.space(),
+            EmbedSlot::Failed(_) => return VectorPlan::Flag,
+            EmbedSlot::Off => return VectorPlan::Skip,
+        };
+        let src = vector_src(&space, &embed_text(memory));
+        match index::vector_src(&self.conn, &memory.frontmatter.id) {
+            Ok(Some(s)) if s == src => VectorPlan::Keep,
+            _ => VectorPlan::Flag,
+        }
+    }
+
     fn embed_failed(&self, reason: String) -> VectorPlan {
         *self.embed_error.borrow_mut() = Some(reason);
         VectorPlan::Flag
@@ -623,6 +637,53 @@ impl Store {
             let _ = fs::remove_file(self.memory_dir().join(old));
         }
         Ok(())
+    }
+
+    /// Bulk-load memories in ONE transaction: the import path for transcripts and benchmarks. Each
+    /// memory's id is derived from its first `provenance.sources` entry, so re-importing the same
+    /// source is a no-op. New memories are team-visible and owned by this handle's principal unless
+    /// set. No per-row ledger event (the caller logs one summary), no consolidation counter bump,
+    /// no embedding: the rows are left for [`Store::embed_pending`] to embed in batches. The
+    /// markdown export is written without fsync (an interrupted import is simply re-run). Returns
+    /// how many were new.
+    pub fn import(&self, memories: &mut [Memory]) -> Result<usize, Error> {
+        let owner = self.principal();
+        let mut rows = Vec::with_capacity(memories.len());
+        for m in memories.iter_mut() {
+            let source = m.frontmatter.provenance.sources.first().ok_or_else(|| {
+                Error::Invalid(vec![Violation {
+                    field: "provenance.sources".into(),
+                    message: "an imported memory needs a source id".into(),
+                }])
+            })?;
+            m.frontmatter.id = format!("imp_{}", hex::encode(&Sha256::digest(source)[..12]));
+            m.frontmatter.owner.get_or_insert_with(|| owner.clone());
+            m.frontmatter.visibility.get_or_insert(Visibility::Team);
+            self.stamp(m)?;
+            self.sign(m)?;
+            rows.push(row_of(m, &self.rel_path(m)));
+        }
+        let mut fresh = Vec::with_capacity(rows.len());
+        {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            for row in rows {
+                if index::path_of(&tx, &row.id)?.is_none() {
+                    index::upsert(&tx, &row)?;
+                    fresh.push(row);
+                }
+            }
+            tx.commit()?;
+        }
+        let dir = self.memory_dir();
+        if let Some(row) = fresh.first() {
+            if let Some(parent) = dir.join(&row.path).parent() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        for row in &fresh {
+            fs::write(dir.join(&row.path), &row.doc)?;
+        }
+        Ok(fresh.len())
     }
 
     /// Validate, sign, persist in one transaction, export, and audit a memory. Returns its id.
@@ -1354,8 +1415,8 @@ impl Store {
     }
 
     /// Rebuild the index rows from the markdown files on disk (a recovery tool: SQLite is the source
-    /// of truth for reads). Vectors whose text did not change are reused, not re-embedded. Returns
-    /// the count indexed.
+    /// of truth for reads). Vectors whose text did not change are reused; the rest are flagged for
+    /// [`Store::embed_pending`], which embeds them in batches. Returns the count indexed.
     pub fn reindex(&self) -> Result<usize, Error> {
         let mut memories = Vec::new();
         for path in markdown_files(&self.memory_dir()) {
@@ -1383,7 +1444,7 @@ impl Store {
         }
         let plans: Vec<(String, VectorPlan)> = memories
             .iter()
-            .map(|(m, _)| (m.frontmatter.id.clone(), self.plan_vector(m)))
+            .map(|(m, _)| (m.frontmatter.id.clone(), self.plan_cached_vector(m)))
             .collect();
         self.apply_vector_plans(plans)?;
         // `clear` wiped the counts with the rest of the derived index; the ledger still has them.
@@ -1452,7 +1513,7 @@ impl Store {
         };
         let space = embedder.space();
         let mut done = 0;
-        for chunk in ids.chunks(32) {
+        for chunk in ids.chunks(EMBED_BATCH) {
             let mut texts = Vec::with_capacity(chunk.len());
             let mut keep = Vec::with_capacity(chunk.len());
             for id in chunk {
@@ -1519,6 +1580,10 @@ fn row_of(memory: &Memory, rel: &str) -> IndexRow {
         updated_at: fm.updated_at.clone(),
         expires_at,
         valid_to: fm.valid_to.clone().unwrap_or_default(),
+        valid_from: fm
+            .valid_from
+            .clone()
+            .unwrap_or_else(|| fm.created_at.clone()),
         tags,
         path: rel.to_string(),
         body: memory.body.clone(),
@@ -1542,6 +1607,9 @@ fn row_of(memory: &Memory, rel: &str) -> IndexRow {
             .collect(),
     }
 }
+
+/// Memories embedded per model call (and per transaction) by `embed_pending` / `reembed`.
+const EMBED_BATCH: usize = 256;
 
 /// Upper bound on semantic candidates fed into fusion, so a `w=1` search never returns the
 /// whole store.

@@ -45,6 +45,15 @@ pub enum Cmd {
         text: String,
         #[command(flatten)]
         filter: FilterArgs,
+        /// Print `{asOf, usedEvidenceTokens, results:[...]}` JSON (for benchmark harnesses).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bulk-load conversation turns from JSONL (`-` = stdin), one memory per line:
+    /// `{"id", "text", "occurred_at"?, "speaker"?, "role"?}`. Re-importing an id is a no-op.
+    Import {
+        #[arg(long)]
+        jsonl: PathBuf,
     },
     /// Validate every stored memory against its schema.
     Validate,
@@ -586,6 +595,13 @@ pub struct FilterArgs {
     /// Hybrid search weight: 0 = keyword only, 1 = semantic only.
     #[arg(long)]
     pub weight: Option<f64>,
+    /// Only memories valid at or before this RFC3339 time.
+    #[arg(long, value_parser = parse_rfc3339)]
+    pub as_of: Option<String>,
+}
+
+fn parse_rfc3339(s: &str) -> Result<String, String> {
+    marrow_store::util::normalize_rfc3339(s).ok_or_else(|| format!("'{s}' is not RFC3339"))
 }
 
 impl FilterArgs {
@@ -601,6 +617,7 @@ impl FilterArgs {
             limit: self.limit,
             exclude_expired: !self.include_expired,
             hybrid_weight: self.weight,
+            as_of: self.as_of.clone(),
             viewer: None,
         }
     }
@@ -670,14 +687,21 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             print_memories(&hits, out);
             Ok(())
         }
-        Cmd::Search { text, filter } => {
+        Cmd::Search { text, filter, json } => {
             let store = open(&cli.root)?;
-            let hits = store
-                .search(&text, &filter.to_query())
-                .map_err(|e| e.to_string())?;
-            print_memories(&hits, out);
+            let mut q = filter.to_query();
+            if json {
+                q.max_tokens = None; // budgeted below, strictly, on the content alone
+            }
+            let hits = store.search(&text, &q).map_err(|e| e.to_string())?;
+            if json {
+                writeln!(out, "{}", search_json(&hits, &filter)).ok();
+            } else {
+                print_memories(&hits, out);
+            }
             Ok(())
         }
+        Cmd::Import { jsonl } => import(&cli.root, &jsonl, out),
         Cmd::Validate => {
             let store = open(&cli.root)?;
             let mut problems = 0;
@@ -737,7 +761,7 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
         Cmd::Doctor => {
             let store = open(&cli.root)?;
             let n = store.reindex().map_err(|e| e.to_string())?;
-            let embedded = store.reembed().map_err(|e| e.to_string())?;
+            let embedded = store.embed_pending().map_err(|e| e.to_string())?;
             writeln!(out, "Reindexed {n} mem(s); embedded {embedded}").ok();
             if let Some(warning) = setup::marrowd_missing() {
                 writeln!(out, "{warning}").ok();
@@ -2053,6 +2077,99 @@ fn build_memory(
         },
         body,
     }
+}
+
+/// The benchmark-harness search shape. Results stop before the content would exceed `--max-tokens`.
+fn search_json(hits: &[Memory], filter: &FilterArgs) -> serde_json::Value {
+    let mut used = 0;
+    let mut results = Vec::new();
+    for m in hits {
+        let cost = marrow_store::query::estimate_tokens(&m.body);
+        if filter.max_tokens.is_some_and(|max| used + cost > max) {
+            break;
+        }
+        used += cost;
+        let fm = &m.frontmatter;
+        let occurred = fm.valid_from.as_deref().unwrap_or(&fm.created_at);
+        results.push(json!({
+            "rank": results.len() + 1,
+            "occurredAt": occurred,
+            "content": m.body,
+            "id": fm.id,
+            "sources": fm.provenance.sources.first()
+                .map(|s| vec![json!({"sourceId": s, "occurredAt": occurred})])
+                .unwrap_or_default(),
+        }));
+    }
+    json!({"asOf": filter.as_of, "usedEvidenceTokens": used, "results": results})
+}
+
+/// Rows per import transaction.
+const IMPORT_BATCH: usize = 5000;
+
+/// `marrow import --jsonl FILE|-`: one fact per line, in batched transactions, then one ledger
+/// event and a batched embedding pass (when a backend is configured).
+fn import(root: &std::path::Path, path: &std::path::Path, out: &mut impl Write) -> Result<(), String> {
+    use std::io::BufRead;
+    let store = open(root)?;
+    let reader: Box<dyn BufRead> = if path.as_os_str() == "-" {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(std::io::BufReader::new(
+            std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        ))
+    };
+    let (mut total, mut fresh) = (0, 0);
+    let mut batch = Vec::with_capacity(IMPORT_BATCH);
+    for (n, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        batch.push(turn_memory(&line).map_err(|e| format!("line {}: {e}", n + 1))?);
+        if batch.len() == IMPORT_BATCH {
+            total += batch.len();
+            fresh += store.import(&mut batch).map_err(|e| e.to_string())?;
+            batch.clear();
+        }
+    }
+    total += batch.len();
+    fresh += store.import(&mut batch).map_err(|e| e.to_string())?;
+    let summary = format!("imported {fresh}, skipped {}", total - fresh);
+    store
+        .log_event("import", "cli", &format!("{summary} from {}", path.display()))
+        .map_err(|e| e.to_string())?;
+    let embedded = store.embed_pending().map_err(|e| e.to_string())?;
+    writeln!(out, "{summary}").ok();
+    if embedded > 0 {
+        writeln!(out, "embedded {embedded}").ok();
+    }
+    Ok(())
+}
+
+/// One JSONL turn as an (unsaved) fact: `"{speaker} ({role}): {text}"`, valid from `occurred_at`.
+fn turn_memory(line: &str) -> Result<Memory, String> {
+    let v: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    let field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let (id, text) = (field("id"), field("text"));
+    if id.is_empty() || text.is_empty() {
+        return Err("needs non-empty \"id\" and \"text\"".into());
+    }
+    let body = match (field("speaker"), field("role")) {
+        (s, r) if s.is_empty() && r.is_empty() => text,
+        (s, r) if r.is_empty() => format!("{s}: {text}"),
+        (s, r) if s.is_empty() => format!("{r}: {text}"),
+        (s, r) => format!("{s} ({r}): {text}"),
+    };
+    let mut m = build_memory(MemoryKind::Fact, None, None, None, "import".into(), vec![], body);
+    m.frontmatter.provenance.sources = vec![id];
+    let at = field("occurred_at");
+    if !at.is_empty() {
+        let at = parse_rfc3339(&at)?;
+        m.frontmatter.created_at = at.clone();
+        m.frontmatter.valid_from = Some(at);
+    }
+    Ok(m)
 }
 
 fn print_memories(hits: &[Memory], out: &mut impl Write) {
