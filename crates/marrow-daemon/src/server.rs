@@ -839,7 +839,7 @@ impl Daemon {
             let messages: u64 = c.query_row(
                 "SELECT COUNT(*) FROM messages WHERE room = ?1",
                 params![room],
-                |x| x.get(0),
+                |x| x.get::<_, i64>(0).map(|n| n.max(0) as u64),
             )?;
             let last: Option<(String, i64, i64)> = c
                 .query_row(
@@ -853,7 +853,7 @@ impl Daemon {
                     "SELECT COUNT(*) FROM deliveries d JOIN messages m ON m.id = d.msg_id
                      WHERE d.session = ?1 AND m.room = ?2 AND d.msg_id > ?3",
                     params![s, room, cursor],
-                    |x| x.get(0),
+                    |x| x.get::<_, i64>(0).map(|n| n.max(0) as u64),
                 )?,
                 None => 0,
             };
