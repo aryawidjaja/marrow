@@ -73,7 +73,7 @@ fn handle_prompt_get(id: Option<Value>, params: Option<&Value>) -> Value {
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    match prompts::get(name) {
+    match prompts::get(name, params.and_then(|p| p.get("arguments"))) {
         Some(prompt) => success(id, prompt),
         None => error(id, -32602, &format!("unknown prompt: {name}")),
     }
@@ -455,6 +455,21 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("mem_write"));
+
+        let text_for = |args: Value| {
+            let req = json!({"jsonrpc":"2.0","id":4,"method":"prompts/get",
+                "params":{"name":"enrich","arguments":args}});
+            let got = handle(dir.path(), &req).unwrap();
+            got["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(names.contains(&"enrich"));
+        assert!(text_for(json!({"mode": "on"})).contains("`marrow enrich on`"));
+        assert!(text_for(json!({})).contains("`marrow enrich status`"));
+        // Anything but the known words is not passed on to a shell.
+        assert!(text_for(json!({"mode": "on; rm -rf ~"})).contains("`marrow enrich status`"));
 
         let missing = handle(
             dir.path(),
