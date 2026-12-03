@@ -2290,8 +2290,8 @@ fn occurred(m: &Memory) -> String {
 /// Where a derived state/preference/instruction/negation stands in its slot's history, as a
 /// content prefix: `[current as of DATE] ` or `[superseded on DATE; latest: TEXT] `. The history is
 /// read under the query's own filters, so with `--as-of` an update made after that moment does not
-/// exist here and the older value reads as current. `None` for everything else (raw turns, events,
-/// assistant advice).
+/// exist here and the older value reads as current. `None` for a slot with a single value, and for
+/// everything else (raw turns, events, assistant advice).
 fn validity_label(
     store: &Store,
     filter: &FilterArgs,
@@ -2321,6 +2321,11 @@ fn validity_label(
         all.sort_by_key(|x| (occurred(x), x.frontmatter.updated_at.clone()));
         all
     });
+    // A slot that never changed has nothing to say: "current" on every lone fact is noise, and a
+    // false certainty when the same attribute was filed under another slot.
+    if history.iter().all(|x| x.body == m.body) {
+        return None;
+    }
     let day = |ts: &str| ts[..ts.len().min(10)].to_string();
     let at = history
         .iter()

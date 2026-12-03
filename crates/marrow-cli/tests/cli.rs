@@ -1355,11 +1355,11 @@ fn enrich_stores_cited_derived_facts_and_labels_them_as_of_the_query() {
         "{advice:?}"
     );
 
-    // Before the update, the old value is the current one and the update does not exist.
+    // Before the update the slot has one value, so it carries no label, and the update does not exist.
     let before = contents(&["--as-of", "2024-04-02T12:00:00Z", "screening tool accurate"]);
     assert_eq!(
         derived(&before, "is 85% accurate.").0,
-        "[current as of 2024-04-02] User said on 2024-04-01 that the screening tool is 85% accurate."
+        "User said on 2024-04-01 that the screening tool is 85% accurate."
     );
     assert!(before.iter().all(|(c, _)| !c.contains("92%")), "{before:?}");
 
