@@ -1,0 +1,86 @@
+{
+  "_what": "The single source for every BEAM number Marrow publishes (README chart and marrow.works). Edit here, then run python3 bench/beam/charts.py.",
+  "benchmark": "BEAM-100K",
+  "benchmark_url": "https://arxiv.org/abs/2510.27246",
+  "harness": "past.dev's open BEAM harness, run unchanged",
+  "harness_url": "https://github.com/pastdotdev/benchmarks",
+  "run_date": "2026-12-03",
+  "n": 400,
+  "protocol": "20 conversations, 400 questions in 10 categories. Answerer and judge: openai/gpt-5.6-luna. Evidence budget 8,000 tokens, at most 100 results, recall as of each question's time. One run per system. Paired comparisons use a conversation-clustered bootstrap with 10,000 resamples.",
+
+  "measured": [
+    {
+      "system": "past.dev",
+      "own": false,
+      "score": 0.914,
+      "memory_bound": 0.851,
+      "storing": "LLM extraction at ingest",
+      "runs": "Hosted",
+      "note": "Its committed answers, re-judged with the same judge as every other row. Published as 92.1% on 29 Sep 2026."
+    },
+    {
+      "system": "Marrow, cheap-LLM mode",
+      "own": true,
+      "score": 0.906,
+      "memory_bound": 0.838,
+      "storing": "Claude Haiku 5.5 extraction, about $0.05 per conversation",
+      "runs": "Your machine",
+      "config": "marrow import --chunk-tokens 120 --enrich-all; marrow search --json --weight 0.5 --group-turns --chronological --whole-turn-tokens 6000",
+      "note": "Same engine plus an opt-in extraction pass that stores typed, cited facts."
+    },
+    {
+      "system": "Marrow, no-LLM mode",
+      "own": true,
+      "score": 0.895,
+      "memory_bound": 0.820,
+      "storing": "No model calls (0 tokens)",
+      "runs": "Your machine",
+      "config": "marrow import --chunk-tokens 120; marrow search --json --weight 0.5",
+      "note": "SQLite full-text search plus on-device embeddings."
+    },
+    {
+      "system": "No memory",
+      "own": false,
+      "reference": true,
+      "score": 0.511,
+      "memory_bound": 0.068,
+      "n": 160,
+      "storing": "None",
+      "runs": "n/a",
+      "note": "The same answer prompt with nothing retrieved. Measured on 160 of the 400 questions (conversations 1-8)."
+    }
+  ],
+
+  "categories": {
+    "_order": ["information_extraction", "knowledge_update", "contradiction_resolution", "multi_session_reasoning", "summarization", "temporal_reasoning", "abstention", "event_ordering", "instruction_following", "preference_following"],
+    "memory_bound": ["contradiction_resolution", "information_extraction", "knowledge_update", "multi_session_reasoning", "summarization"],
+    "past.dev": {"abstention": 0.975, "contradiction_resolution": 0.747, "event_ordering": 1.0, "information_extraction": 0.944, "instruction_following": 0.963, "knowledge_update": 0.894, "multi_session_reasoning": 0.679, "preference_following": 0.988, "summarization": 0.994, "temporal_reasoning": 0.956},
+    "Marrow, cheap-LLM mode": {"abstention": 0.975, "contradiction_resolution": 0.747, "event_ordering": 0.998, "information_extraction": 0.873, "instruction_following": 0.938, "knowledge_update": 0.9, "multi_session_reasoning": 0.677, "preference_following": 0.994, "summarization": 0.992, "temporal_reasoning": 0.969},
+    "Marrow, no-LLM mode": {"abstention": 0.925, "contradiction_resolution": 0.716, "event_ordering": 1.0, "information_extraction": 0.872, "instruction_following": 0.988, "knowledge_update": 0.819, "multi_session_reasoning": 0.705, "preference_following": 0.994, "summarization": 0.99, "temporal_reasoning": 0.944},
+    "No memory": {"abstention": 1.0, "contradiction_resolution": 0.016, "event_ordering": 1.0, "information_extraction": 0.0, "instruction_following": 0.781, "knowledge_update": 0.0, "multi_session_reasoning": 0.062, "preference_following": 1.0, "summarization": 0.263, "temporal_reasoning": 0.984}
+  },
+
+  "paired": [
+    {"a": "past.dev", "b": "Marrow, cheap-LLM mode", "delta": -0.0076, "ci95": [-0.0156, 0.0000], "wins": 20, "ties": 352, "losses": 28},
+    {"a": "past.dev", "b": "Marrow, no-LLM mode", "delta": -0.0186, "ci95": [-0.0300, -0.0070]}
+  ],
+
+  "self_reported": {
+    "_caveat": "Each vendor's own published BEAM-100K number, with its own answer model, judge and prompts. Not run on the harness above, so not directly comparable to the measured rows.",
+    "rows": [
+      {"system": "past.dev (as published)", "score": 0.9208, "setup": "answerer and judge gpt-5.6-luna, same harness", "source": "https://github.com/pastdotdev/benchmarks"},
+      {"system": "Mastra Observational Memory", "score": 0.833, "setup": "answerer Claude Opus 5.5, judge Gemini 3 Flash", "source": "https://mastra.ai/research/observational-memory-beam"},
+      {"system": "Exabase M-1", "score": 0.769, "setup": "answerer Gemini 3 Flash", "source": "https://www.webull.com/news/15304952493908992"},
+      {"system": "Hindsight", "score": 0.734, "setup": "answerer not stated", "source": "https://hindsight.ai/oss/blog/2026/04/02/beam-sota"},
+      {"system": "Honcho", "score": 0.630, "setup": "answerer Claude Haiku 4.5 agent", "source": "https://espirai-blog.pages.dev/research/Benchmarking-Honcho"},
+      {"system": "BEAM paper, best baseline (LIGHT, Llama-4-Maverick)", "score": 0.358, "setup": "the paper's own harness and prompts", "source": "https://arxiv.org/abs/2510.27246"}
+    ]
+  },
+
+  "disclosures": [
+    "Marrow's settings were chosen by looking at results on these same 400 questions: conversations 1-5 for tuning, and all 20 while diagnosing losses. Read Marrow's numbers as best case on this split.",
+    "Each system was run once. Re-judging identical answers moves a 100-question score by about one point.",
+    "The harness's answer prompt includes hints from the gold annotations, so six categories score near 100% with no memory at all. Memory-bound is the mean of the five categories that need retrieval.",
+    "The no-memory row covers 160 of the 400 questions."
+  ]
+}
