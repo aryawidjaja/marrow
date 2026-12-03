@@ -896,6 +896,72 @@ fn import_splits_long_turns_into_passages_citing_the_turn() {
 }
 
 #[test]
+fn search_json_groups_a_turns_passages_and_orders_by_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let rows = [
+        (
+            "old",
+            "2024-04-01T12:00:00Z",
+            "The garden pond tank holds exactly 40 litres of water.\nWe put a heron net over the pond after the fish went.",
+        ),
+        (
+            "new",
+            "2024-04-02T12:00:00Z",
+            "Update: we swapped the pond tank, it holds 60 litres now.\nThe old pump was too weak, so a new pump came with it.",
+        ),
+    ];
+    let lines: String = rows
+        .iter()
+        .map(|(id, at, text)| {
+            format!(
+                "{}\n",
+                serde_json::json!({"id": id, "text": text, "role": "user", "occurred_at": at})
+            )
+        })
+        .collect();
+    let file = root.join("t.jsonl");
+    std::fs::write(&file, lines).unwrap();
+    ok(
+        root,
+        &[
+            "import",
+            "--jsonl",
+            file.to_str().unwrap(),
+            "--chunk-tokens",
+            "16",
+        ],
+    );
+
+    let flat = search_json(root, &["pond tank litres heron pump"]);
+    let grouped = search_json(
+        root,
+        &[
+            "--group-turns",
+            "--chronological",
+            "pond tank litres heron pump",
+        ],
+    );
+    let results = grouped["results"].as_array().unwrap();
+    assert!(
+        results.len() < flat["results"].as_array().unwrap().len(),
+        "{grouped}"
+    );
+    let ids: Vec<_> = results
+        .iter()
+        .map(|r| r["sources"][0]["sourceId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["old", "new"], "oldest first, one result per turn");
+    let old = results[0]["content"].as_str().unwrap();
+    assert!(
+        old.starts_with("user: The garden pond tank") && old.matches("user: ").count() == 1,
+        "{old}"
+    );
+    assert_eq!(grouped["usedEvidenceTokens"], flat["usedEvidenceTokens"]);
+}
+
+#[test]
 fn import_is_idempotent_on_the_turn_id() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

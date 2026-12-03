@@ -48,6 +48,12 @@ pub enum Cmd {
         /// Print `{asOf, usedEvidenceTokens, results:[...]}` JSON (for benchmark harnesses).
         #[arg(long)]
         json: bool,
+        /// JSON: list the selected evidence oldest first, so the latest statement reads last.
+        #[arg(long, requires = "json")]
+        chronological: bool,
+        /// JSON: merge passages of the same turn into one result, in passage order.
+        #[arg(long, requires = "json")]
+        group_turns: bool,
     },
     /// Bulk-load conversation turns from JSONL (`-` = stdin), one memory per line:
     /// `{"id", "text", "occurred_at"?, "speaker"?, "role"?}`. Re-importing an id is a no-op.
@@ -695,7 +701,13 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             print_memories(&hits, out);
             Ok(())
         }
-        Cmd::Search { text, filter, json } => {
+        Cmd::Search {
+            text,
+            filter,
+            json,
+            chronological,
+            group_turns,
+        } => {
             let store = open(&cli.root)?;
             let mut q = filter.to_query();
             if json {
@@ -704,7 +716,8 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             }
             let hits = store.search(&text, &q).map_err(|e| e.to_string())?;
             if json {
-                writeln!(out, "{}", search_json(&hits, &filter)).ok();
+                let evidence = search_json(&hits, &filter, chronological, group_turns);
+                writeln!(out, "{evidence}").ok();
             } else {
                 print_memories(&hits, out);
             }
@@ -2092,33 +2105,95 @@ fn build_memory(
 }
 
 /// The benchmark-harness search shape: hits packed greedily into `--max-tokens` (one that would
-/// overflow is skipped, smaller ones after it still fit), at most `--limit` of them.
-fn search_json(hits: &[Memory], filter: &FilterArgs) -> serde_json::Value {
+/// overflow is skipped, smaller ones after it still fit), at most `--limit` of them. Selection is
+/// always by relevance; `group_turns` and `chronological` only change how the selection is laid out.
+fn search_json(
+    hits: &[Memory],
+    filter: &FilterArgs,
+    chronological: bool,
+    group_turns: bool,
+) -> serde_json::Value {
     let mut used = 0;
-    let mut results = Vec::new();
+    let mut picked: Vec<&Memory> = Vec::new();
     for m in hits {
-        if filter.limit.is_some_and(|n| results.len() >= n) {
+        if filter.limit.is_some_and(|n| picked.len() >= n) {
             break;
         }
-        let content = m.body.trim_end();
-        let cost = marrow_store::query::estimate_tokens(content);
+        let cost = marrow_store::query::estimate_tokens(m.body.trim_end());
         if filter.max_tokens.is_some_and(|max| used + cost > max) {
             continue;
         }
         used += cost;
-        let fm = &m.frontmatter;
-        let occurred = fm.valid_from.as_deref().unwrap_or(&fm.created_at);
-        results.push(json!({
-            "rank": results.len() + 1,
-            "occurredAt": occurred,
-            "content": content,
-            "id": fm.id,
-            "sources": fm.provenance.sources.first()
-                .map(|s| vec![json!({"sourceId": s, "occurredAt": occurred})])
-                .unwrap_or_default(),
-        }));
+        picked.push(m);
     }
+    let turn = |m: &Memory| m.frontmatter.provenance.sources.first().cloned();
+    // Each group: one turn's passages (or one memory), at the place of its best-ranked member.
+    let mut groups: Vec<Vec<&Memory>> = Vec::new();
+    for m in picked {
+        match turn(m).filter(|_| group_turns) {
+            Some(t) => match groups.iter_mut().find(|g| turn(g[0]).as_ref() == Some(&t)) {
+                Some(g) => g.push(m),
+                None => groups.push(vec![m]),
+            },
+            None => groups.push(vec![m]),
+        }
+    }
+    for g in &mut groups {
+        g.sort_by_key(|m| passage_index(m));
+    }
+    let occurred = |m: &Memory| {
+        let fm = &m.frontmatter;
+        fm.valid_from
+            .clone()
+            .unwrap_or_else(|| fm.created_at.clone())
+    };
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    if chronological {
+        order.sort_by_key(|&i| occurred(groups[i][0])); // stable: ties keep relevance order
+    }
+    let results: Vec<_> = order
+        .iter()
+        .enumerate()
+        .map(|(rank, &i)| {
+            let g = &groups[i];
+            let at = occurred(g[0]);
+            json!({
+                "rank": rank + 1,
+                "occurredAt": at,
+                "content": joined_passages(g),
+                "id": g[0].frontmatter.id,
+                "sources": turn(g[0])
+                    .map(|s| vec![json!({"sourceId": s, "occurredAt": at})])
+                    .unwrap_or_default(),
+            })
+        })
+        .collect();
     json!({"asOf": filter.as_of, "usedEvidenceTokens": used, "results": results})
+}
+
+/// Which passage of its turn a memory is: `turn#pK` in its second source, the first one has none.
+fn passage_index(m: &Memory) -> usize {
+    m.frontmatter
+        .provenance
+        .sources
+        .get(1)
+        .and_then(|s| s.rsplit_once("#p"))
+        .and_then(|(_, k)| k.parse().ok())
+        .unwrap_or(0)
+}
+
+/// One turn's passages as one text: the speaker prefix once, `[…]` where passages were skipped.
+fn joined_passages(g: &[&Memory]) -> String {
+    let first = g[0].body.trim_end();
+    let prefix = first.find(": ").map_or("", |i| &first[..i + 2]);
+    let mut text = first.to_string();
+    for pair in g.windows(2) {
+        let body = pair[1].body.trim_end();
+        let gap = passage_index(pair[1]) > passage_index(pair[0]) + 1;
+        text.push_str(if gap { " […] " } else { " " });
+        text.push_str(body.strip_prefix(prefix).unwrap_or(body));
+    }
+    text
 }
 
 /// Rows per import transaction.
