@@ -15,6 +15,7 @@ use marrow_store::{knowledge_docs, ClaimScope, Query, Store};
 use serde_json::json;
 
 mod codex_hooks;
+mod enrich;
 mod setup;
 
 /// Marrow: a markdown-native memory store for AI agents.
@@ -64,6 +65,23 @@ pub enum Cmd {
         /// Split turns longer than this many tokens into passages (each cites its turn). 0 = never.
         #[arg(long, default_value_t = 0)]
         chunk_tokens: usize,
+        /// With enrich on: extract from every turn in the file, not only the newly imported ones
+        /// (to retry after a failed extraction).
+        #[arg(long)]
+        enrich_all: bool,
+    },
+    /// LLM-assisted storing. `on` makes `marrow import` also send the imported turns to a cheap
+    /// model and store the typed facts it extracts next to them; `off` (the default) sends
+    /// nothing anywhere. The API key is read from the environment, never stored.
+    Enrich {
+        #[arg(value_enum, default_value = "status")]
+        action: EnrichAction,
+        /// Model id at the endpoint (with `on`).
+        #[arg(long)]
+        model: Option<String>,
+        /// OpenAI-compatible base URL (with `on`), e.g. http://localhost:11434/v1 for Ollama.
+        #[arg(long)]
+        base_url: Option<String>,
     },
     /// Validate every stored memory against its schema.
     Validate,
@@ -348,6 +366,13 @@ pub enum Cmd {
         #[arg(long)]
         apply: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EnrichAction {
+    On,
+    Off,
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -716,7 +741,7 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             }
             let hits = store.search(&text, &q).map_err(|e| e.to_string())?;
             if json {
-                let evidence = search_json(&hits, &filter, chronological, group_turns);
+                let evidence = search_json(&store, &hits, &filter, chronological, group_turns);
                 writeln!(out, "{evidence}").ok();
             } else {
                 print_memories(&hits, out);
@@ -726,7 +751,13 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
         Cmd::Import {
             jsonl,
             chunk_tokens,
-        } => import(&cli.root, &jsonl, chunk_tokens, out),
+            enrich_all,
+        } => import(&cli.root, &jsonl, chunk_tokens, enrich_all, out),
+        Cmd::Enrich {
+            action,
+            model,
+            base_url,
+        } => enrich_cmd(&cli.root, action, model, base_url, out),
         Cmd::Validate => {
             let store = open(&cli.root)?;
             let mut problems = 0;
@@ -2064,6 +2095,72 @@ fn run_share(root: &std::path::Path, action: ShareCmd, out: &mut impl Write) -> 
     Ok(())
 }
 
+/// `marrow enrich on|off|status`: the switch for LLM-assisted storing, kept in the store config.
+fn enrich_cmd(
+    root: &std::path::Path,
+    action: EnrichAction,
+    model: Option<String>,
+    base_url: Option<String>,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    use marrow_store::EnrichMode;
+    let cfg_path = root.join(".marrow/.marrow.toml");
+    if !root.join(".marrow").exists() {
+        return Err("no .marrow store here — run `marrow init` first".into());
+    }
+    let mut cfg = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|t| marrow_store::Config::from_toml(&t).ok())
+        .unwrap_or_default();
+    if action != EnrichAction::Status {
+        cfg.enrich.mode = if action == EnrichAction::On {
+            EnrichMode::Llm
+        } else {
+            EnrichMode::Off
+        };
+        if let Some(m) = model {
+            cfg.enrich.model = m;
+        }
+        if let Some(u) = base_url {
+            cfg.enrich.base_url = u;
+        }
+        std::fs::write(&cfg_path, cfg.to_toml()).map_err(|e| e.to_string())?;
+    }
+    let e = &cfg.enrich;
+    let name = |m: EnrichMode| if m == EnrichMode::Llm { "llm" } else { "off" };
+    let mode = e.effective_mode();
+    let overridden = if mode == e.mode {
+        String::new()
+    } else {
+        format!(
+            " (MARROW_ENRICH overrides the config, which says {})",
+            name(e.mode)
+        )
+    };
+    writeln!(out, "enrich: {}{overridden}", name(mode)).ok();
+    writeln!(out, "model: {}", e.model).ok();
+    writeln!(out, "base URL: {}", e.base_url).ok();
+    match e.api_key() {
+        Some((var, _)) => writeln!(out, "API key: set in ${var}").ok(),
+        None => writeln!(
+            out,
+            "API key: not set (export {}; OPENROUTER_API_KEY and OPENAI_API_KEY also work)",
+            e.api_key_env
+        )
+        .ok(),
+    };
+    if mode == EnrichMode::Llm {
+        writeln!(
+            out,
+            "privacy: `marrow import` now sends the turns it imports to {}; lines that look like \
+             credentials are redacted first (best effort). `marrow enrich off` stops it.",
+            e.base_url
+        )
+        .ok();
+    }
+    Ok(())
+}
+
 fn build_memory(
     kind: MemoryKind,
     topic: Option<String>,
@@ -2108,6 +2205,7 @@ fn build_memory(
 /// overflow is skipped, smaller ones after it still fit), at most `--limit` of them. Selection is
 /// always by relevance; `group_turns` and `chronological` only change how the selection is laid out.
 fn search_json(
+    store: &Store,
     hits: &[Memory],
     filter: &FilterArgs,
     chronological: bool,
@@ -2115,23 +2213,37 @@ fn search_json(
 ) -> serde_json::Value {
     let mut used = 0;
     let mut picked: Vec<&Memory> = Vec::new();
+    let mut histories = std::collections::HashMap::new();
+    let mut labels = std::collections::HashMap::new();
     for m in hits {
         if filter.limit.is_some_and(|n| picked.len() >= n) {
             break;
         }
-        let cost = marrow_store::query::estimate_tokens(m.body.trim_end());
+        let label = validity_label(store, filter, m, &mut histories);
+        let cost = match &label {
+            Some(l) => marrow_store::query::estimate_tokens(&format!("{l}{}", m.body.trim_end())),
+            None => marrow_store::query::estimate_tokens(m.body.trim_end()),
+        };
         if filter.max_tokens.is_some_and(|max| used + cost > max) {
             continue;
         }
         used += cost;
         picked.push(m);
+        if let Some(l) = label {
+            labels.insert(m.frontmatter.id.as_str(), l);
+        }
     }
     let turn = |m: &Memory| m.frontmatter.provenance.sources.first().cloned();
+    let derived = |m: &Memory| m.frontmatter.tags.iter().any(|t| t == enrich::DERIVED);
     // Each group: one turn's passages (or one memory), at the place of its best-ranked member.
     let mut groups: Vec<Vec<&Memory>> = Vec::new();
     for m in picked {
-        match turn(m).filter(|_| group_turns) {
-            Some(t) => match groups.iter_mut().find(|g| turn(g[0]).as_ref() == Some(&t)) {
+        // A derived item cites its turn but is its own note, never a passage of it.
+        match turn(m).filter(|_| group_turns && !derived(m)) {
+            Some(t) => match groups
+                .iter_mut()
+                .find(|g| !derived(g[0]) && turn(g[0]).as_ref() == Some(&t))
+            {
                 Some(g) => g.push(m),
                 None => groups.push(vec![m]),
             },
@@ -2141,12 +2253,6 @@ fn search_json(
     for g in &mut groups {
         g.sort_by_key(|m| passage_index(m));
     }
-    let occurred = |m: &Memory| {
-        let fm = &m.frontmatter;
-        fm.valid_from
-            .clone()
-            .unwrap_or_else(|| fm.created_at.clone())
-    };
     let mut order: Vec<usize> = (0..groups.len()).collect();
     if chronological {
         order.sort_by_key(|&i| occurred(groups[i][0])); // stable: ties keep relevance order
@@ -2160,7 +2266,10 @@ fn search_json(
             json!({
                 "rank": rank + 1,
                 "occurredAt": at,
-                "content": joined_passages(g),
+                "content": match labels.get(g[0].frontmatter.id.as_str()) {
+                    Some(label) => format!("{label}{}", joined_passages(g)),
+                    None => joined_passages(g),
+                },
                 "id": g[0].frontmatter.id,
                 "sources": turn(g[0])
                     .map(|s| vec![json!({"sourceId": s, "occurredAt": at})])
@@ -2169,6 +2278,67 @@ fn search_json(
         })
         .collect();
     json!({"asOf": filter.as_of, "usedEvidenceTokens": used, "results": results})
+}
+
+fn occurred(m: &Memory) -> String {
+    let fm = &m.frontmatter;
+    fm.valid_from
+        .clone()
+        .unwrap_or_else(|| fm.created_at.clone())
+}
+
+/// Where a derived state/preference/instruction/negation stands in its slot's history, as a
+/// content prefix: `[current as of DATE] ` or `[superseded on DATE; latest: TEXT] `. The history is
+/// read under the query's own filters, so with `--as-of` an update made after that moment does not
+/// exist here and the older value reads as current. `None` for everything else (raw turns, events,
+/// assistant advice).
+fn validity_label(
+    store: &Store,
+    filter: &FilterArgs,
+    m: &Memory,
+    histories: &mut std::collections::HashMap<String, Vec<Memory>>,
+) -> Option<String> {
+    let in_history = |m: &Memory| {
+        let has = |t: &str| m.frontmatter.tags.iter().any(|x| x == t);
+        has(enrich::DERIVED) && !has("event") && !has(enrich::ASSISTANT)
+    };
+    if !in_history(m) {
+        return None;
+    }
+    let slot = m.frontmatter.topic.clone()?;
+    let history = histories.entry(slot.clone()).or_insert_with(|| {
+        let q = Query {
+            kind: None,
+            topic: Some(slot),
+            tag: Some(enrich::DERIVED.into()),
+            limit: None,
+            max_tokens: None,
+            context: 0,
+            ..filter.to_query()
+        };
+        let mut all = store.query(&q).unwrap_or_default();
+        all.retain(in_history);
+        all.sort_by_key(|x| (occurred(x), x.frontmatter.updated_at.clone()));
+        all
+    });
+    let day = |ts: &str| ts[..ts.len().min(10)].to_string();
+    let at = history
+        .iter()
+        .position(|x| x.frontmatter.id == m.frontmatter.id)?;
+    let replaced = history[at + 1..].iter().find(|x| x.body != m.body);
+    let latest = history.last()?;
+    Some(match replaced {
+        // Restated last after a detour (A, B, A) is current again.
+        Some(next) if latest.body != m.body => format!(
+            "[superseded on {}; latest: {}] ",
+            day(&occurred(next)),
+            latest.body.trim_end()
+        ),
+        _ => match &filter.as_of {
+            Some(t) => format!("[current as of {}] ", day(t)),
+            None => "[current] ".to_string(),
+        },
+    })
 }
 
 /// Which passage of its turn a memory is: `turn#pK` in its second source, the first one has none.
@@ -2205,6 +2375,7 @@ fn import(
     root: &std::path::Path,
     path: &std::path::Path,
     chunk_tokens: usize,
+    enrich_all: bool,
     out: &mut impl Write,
 ) -> Result<(), String> {
     use std::io::BufRead;
@@ -2219,6 +2390,24 @@ fn import(
             std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?,
         ))
     };
+    let enrich_cfg = store.enrich_config().clone();
+    let enriching = enrich_cfg.effective_mode() == marrow_store::EnrichMode::Llm;
+    let mut turns: Vec<enrich::Turn> = Vec::new();
+    // Import a batch; when enriching, keep the turns it stored (an already-imported one keeps an
+    // empty id) for the extraction pass.
+    let mut flush = |batch: &mut Vec<Memory>| -> Result<usize, String> {
+        let fresh = store.import(batch).map_err(|e| e.to_string())?;
+        if enriching {
+            turns.extend(
+                batch
+                    .iter()
+                    .filter(|m| enrich_all || !m.frontmatter.id.is_empty())
+                    .map(enrich::Turn::of),
+            );
+        }
+        batch.clear();
+        Ok(fresh)
+    };
     let (mut total, mut fresh) = (0, 0);
     let mut batch = Vec::with_capacity(IMPORT_BATCH);
     for (n, line) in reader.lines().enumerate() {
@@ -2231,12 +2420,11 @@ fn import(
         );
         if batch.len() >= IMPORT_BATCH {
             total += batch.len();
-            fresh += store.import(&mut batch).map_err(|e| e.to_string())?;
-            batch.clear();
+            fresh += flush(&mut batch)?;
         }
     }
     total += batch.len();
-    fresh += store.import(&mut batch).map_err(|e| e.to_string())?;
+    fresh += flush(&mut batch)?;
     let summary = format!("imported {fresh}, skipped {}", total - fresh);
     store
         .log_event(
@@ -2245,12 +2433,38 @@ fn import(
             &format!("{summary} from {}", path.display()),
         )
         .map_err(|e| e.to_string())?;
+    // The raw turns are committed above; whatever the extraction does, they stay.
+    let mut enriched = None;
+    if enriching && !turns.is_empty() {
+        let started = std::time::Instant::now();
+        let (mut derived, report) = enrich::extract(&enrich_cfg, &turns);
+        let new = store.import(&mut derived).map_err(|e| e.to_string())?;
+        let lines = report.lines(
+            &enrich_cfg.model,
+            derived.len(),
+            new,
+            started.elapsed().as_secs_f64(),
+        );
+        store
+            .log_event("enrich", "cli", lines.lines().next().unwrap_or(""))
+            .map_err(|e| e.to_string())?;
+        enriched = Some((lines, report.failed, report.requests));
+    }
     let embedded = store.embed_pending().map_err(|e| e.to_string())?;
     writeln!(out, "{summary}").ok();
+    if let Some((lines, _, _)) = &enriched {
+        writeln!(out, "{lines}").ok();
+    }
     if embedded > 0 {
         writeln!(out, "embedded {embedded}").ok();
     }
-    Ok(())
+    match enriched {
+        Some((_, failed, requests)) if failed > 0 => Err(format!(
+            "enrich: {failed} of {requests} request(s) failed; the turns themselves are imported. \
+             Re-run with --enrich-all to retry the extraction."
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// One JSONL turn as (unsaved) facts: `"{speaker} ({role}): {text}"`, valid from `occurred_at`.

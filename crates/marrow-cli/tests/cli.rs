@@ -12,6 +12,9 @@ fn test_env() {
         let sandbox = std::env::temp_dir().join(format!("marrow-cli-tests-{}", std::process::id()));
         std::env::set_var("MARROW_HOME", sandbox.join("marrow-home"));
         std::env::set_var("MARROWD_BIN", "/nonexistent/marrowd");
+        // Enrich tests talk to a local mock endpoint; the mode itself comes from each store's config.
+        std::env::set_var("MARROW_LLM_API_KEY", "test-key-never-printed");
+        std::env::remove_var("MARROW_ENRICH");
         // `setup`/`uninstall` shell out to `claude mcp …` and read user-level config. Any test may
         // run them, in any order, so the sandbox must be in place before the FIRST command: user
         // config dirs in the sandbox, and stub `claude`/`codex` first on PATH that only log.
@@ -1144,4 +1147,278 @@ fn imported_turns_embed_in_batches_and_the_vector_lane_honours_as_of() {
         .iter()
         .all(|r| r["occurredAt"].as_str().unwrap() <= "2024-04-01T23:00:00Z"));
     assert!(ok(root, &["doctor"]).contains("Reindexed 3 mem(s); embedded 0"));
+}
+
+/// A local OpenAI-compatible endpoint: answers the n-th request (from 0) with `reply(n, body)` as
+/// (status, body), and records every request as `headers\n\nbody`.
+fn mock_llm(
+    reply: impl Fn(usize, &str) -> (u16, String) + Send + 'static,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            let (head, body) = loop {
+                let n = stream.read(&mut buf).unwrap();
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length: ")?
+                                .parse()
+                                .ok()
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= len || n == 0 {
+                        break (head.to_string(), body.to_string());
+                    }
+                }
+            };
+            let n = {
+                let mut log = log.lock().unwrap();
+                log.push(format!("{head}\n\n{body}"));
+                log.len() - 1
+            };
+            let (code, out) = reply(n, &body);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}",
+                out.len()
+            );
+        }
+    });
+    (url, seen)
+}
+
+/// What a model would extract from the turns of [`accuracy_jsonl`], as a chat-completions reply.
+fn extraction(request: &str) -> (u16, String) {
+    let req: serde_json::Value = serde_json::from_str(request).unwrap();
+    let user = req["messages"][1]["content"].as_str().unwrap();
+    let slot = "screening_tool.accuracy";
+    let mut items = vec![serde_json::json!(
+        {"type": "state", "slot": slot, "text": "User said it.", "source": "no-such-turn"}
+    )];
+    for line in user.lines() {
+        let turn: serde_json::Value = serde_json::from_str(line).unwrap();
+        let text = turn["text"].as_str().unwrap();
+        let said = if text.contains("85%") {
+            "User said on 2024-04-01 that the screening tool is 85% accurate."
+        } else if text.contains("92%") {
+            "User said on 2024-04-03 that the screening tool is now 92% accurate."
+        } else if text.contains("aim for") {
+            "The screening tool should reach 90% accuracy."
+        } else {
+            continue;
+        };
+        items.push(
+            serde_json::json!({"type": "state", "slot": slot, "text": said, "source": turn["id"]}),
+        );
+    }
+    let content = serde_json::json!({ "items": items }).to_string();
+    let reply = serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": content}}],
+        "usage": {"prompt_tokens": 10000, "completion_tokens": 1000}
+    });
+    (200, reply.to_string())
+}
+
+/// A value stated, advised on by the assistant, then updated two days later.
+fn accuracy_jsonl(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("accuracy.jsonl");
+    let line = |id: &str, day: u32, role: &str, text: &str| {
+        serde_json::json!({
+            "id": id, "text": text, "occurred_at": format!("2024-04-{day:02}T12:00:00Z"),
+            "speaker": if role == "user" { "Ann" } else { "Bot" }, "role": role
+        })
+        .to_string()
+    };
+    let secret = format!("sk-ant-{}", "a".repeat(40));
+    let body = [
+        line(
+            "t1",
+            1,
+            "user",
+            &format!("Our screening tool is 85% accurate.\nthe api key is {secret}"),
+        ),
+        line("t2", 2, "assistant", "I would aim for 90% before launch."),
+        line(
+            "t3",
+            3,
+            "user",
+            "We retrained it: the screening tool is now 92% accurate.",
+        ),
+    ]
+    .join("\n");
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+#[test]
+fn enrich_stores_cited_derived_facts_and_labels_them_as_of_the_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let off = ok(root, &["enrich"]);
+    assert!(off.starts_with("enrich: off\n"), "{off}");
+    assert!(!off.contains("privacy:"), "{off}");
+
+    let (url, seen) = mock_llm(|_, body| extraction(body));
+    let on = ok(root, &["enrich", "on", "--base-url", &url]);
+    assert!(on.starts_with("enrich: llm\n"), "{on}");
+    assert!(on.contains("API key: set in $MARROW_LLM_API_KEY"), "{on}");
+    assert!(on.contains("privacy:") && on.contains(&url), "{on}");
+    assert!(!on.contains("test-key-never-printed"), "{on}");
+    let cfg = std::fs::read_to_string(root.join(".marrow/.marrow.toml")).unwrap();
+    assert!(
+        cfg.contains("mode = \"llm\"") && !cfg.contains("test-key"),
+        "{cfg}"
+    );
+
+    let jsonl = accuracy_jsonl(root);
+    let jsonl = jsonl.to_str().unwrap();
+    let out = ok(root, &["import", "--jsonl", jsonl]);
+    assert!(out.starts_with("imported 3, skipped 0\n"), "{out}");
+    assert!(out.contains("enrich: 1 request(s) to anthropic/claude-haiku-5.5, 0 failed, 0 unparsed; 10000 input + 1000 output tokens, est. cost $0.0015;"), "{out}");
+    assert!(
+        out.contains("enrich: 3 derived item(s), 3 new, 1 dropped"),
+        "{out}"
+    );
+
+    // One request, authorised from the environment, with the credential line redacted.
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let sent = seen[0].to_lowercase();
+        assert!(sent.contains("authorization: bearer test-key-never-printed"));
+        assert!(sent.contains("post /v1/chat/completions"));
+        assert!(!sent.contains("sk-ant-") && sent.contains("[redacted: anthropic_key]"));
+        assert!(sent.contains("85% accurate"));
+    }
+
+    let contents = |args: &[&str]| -> Vec<(String, String)> {
+        search_json(root, args)["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["content"].as_str().unwrap().to_string(),
+                    r["sources"][0]["sourceId"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let derived = |all: &[(String, String)], needle: &str| -> (String, String) {
+        all.iter()
+            .find(|(c, _)| c.ends_with(needle) && c.contains("User said"))
+            .unwrap_or_else(|| panic!("no derived item with {needle}: {all:?}"))
+            .clone()
+    };
+    // Now: the old value says what replaced it, the new one is current, each citing its turn.
+    let now = contents(&["--group-turns", "screening tool accurate"]);
+    assert_eq!(
+        derived(&now, "is 85% accurate."),
+        (
+            "[superseded on 2024-04-03; latest: User said on 2024-04-03 that the screening tool \
+             is now 92% accurate.] User said on 2024-04-01 that the screening tool is 85% accurate."
+                .to_string(),
+            "t1".to_string()
+        )
+    );
+    assert_eq!(
+        derived(&now, "now 92% accurate."),
+        (
+            "[current] User said on 2024-04-03 that the screening tool is now 92% accurate."
+                .to_string(),
+            "t3".to_string()
+        )
+    );
+    // The raw turns are still there, verbatim, and never merged with the notes that cite them.
+    assert!(now.iter().any(|(c, s)| c
+        .starts_with("Ann (user): Our screening tool is 85% accurate.")
+        && s == "t1"));
+    // Assistant content is advice, outside the slot's history.
+    let advice = contents(&["screening tool should reach"]);
+    assert!(
+        advice.iter().any(|(c, s)| c
+            == "Assistant advised: The screening tool should reach 90% accuracy."
+            && s == "t2"),
+        "{advice:?}"
+    );
+
+    // Before the update, the old value is the current one and the update does not exist.
+    let before = contents(&["--as-of", "2024-04-02T12:00:00Z", "screening tool accurate"]);
+    assert_eq!(
+        derived(&before, "is 85% accurate.").0,
+        "[current as of 2024-04-02] User said on 2024-04-01 that the screening tool is 85% accurate."
+    );
+    assert!(before.iter().all(|(c, _)| !c.contains("92%")), "{before:?}");
+
+    // Re-importing sends nothing; --enrich-all asks again and stores nothing twice.
+    let again = ok(root, &["import", "--jsonl", jsonl]);
+    assert_eq!(again, "imported 0, skipped 3\n");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let all = ok(root, &["import", "--jsonl", jsonl, "--enrich-all"]);
+    assert!(all.contains("enrich: 3 derived item(s), 0 new"), "{all}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    // Off again: nothing leaves the machine and the import prints what it always did.
+    ok(root, &["enrich", "off"]);
+    let other = dir.path().join("more.jsonl");
+    std::fs::write(&other, r#"{"id": "t9", "text": "It is 95% accurate now."}"#).unwrap();
+    let plain = ok(root, &["import", "--jsonl", other.to_str().unwrap()]);
+    assert_eq!(plain, "imported 1, skipped 0\n");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn enrich_failures_never_cost_the_raw_import() {
+    // A rejected key: reported, nothing retried, the turns are in.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let (url, seen) = mock_llm(|_, _| (401, r#"{"error": "bad key"}"#.to_string()));
+    ok(
+        root,
+        &["enrich", "on", "--base-url", &url, "--model", "some/model"],
+    );
+    let jsonl = accuracy_jsonl(root);
+    let jsonl = jsonl.to_str().unwrap();
+    let failed = err(root, &["import", "--jsonl", jsonl]);
+    assert!(failed.contains("1 of 1 request(s) failed"), "{failed}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(ok(root, &["search", "screening"]).contains("2 result(s)"));
+
+    // A transient error is retried; an answer that is not JSON is counted and skipped.
+    let (url, seen) = mock_llm(|n, body| match n {
+        0 => (503, "busy".to_string()),
+        1 => (
+            200,
+            r#"{"choices": [{"message": {"content": "I cannot do that."}}]}"#.to_string(),
+        ),
+        _ => extraction(body),
+    });
+    ok(root, &["enrich", "on", "--base-url", &url]);
+    let out = ok(root, &["import", "--jsonl", jsonl, "--enrich-all"]);
+    assert!(
+        out.contains(
+            "enrich: 1 request(s) to some/model, 0 failed, 1 unparsed; 0 input + 0 output tokens;"
+        ),
+        "{out}"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    let out = ok(root, &["import", "--jsonl", jsonl, "--enrich-all"]);
+    assert!(
+        out.contains("enrich: 3 derived item(s), 3 new, 1 dropped"),
+        "{out}"
+    );
 }
