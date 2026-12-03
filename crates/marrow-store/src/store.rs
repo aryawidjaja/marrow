@@ -1212,6 +1212,11 @@ impl Store {
         })
     }
 
+    /// The `[enrich]` settings (LLM-assisted storing).
+    pub fn enrich_config(&self) -> &crate::config::EnrichConfig {
+        &self.config.enrich
+    }
+
     /// Configured response-rendering mode (full bodies vs terse budgeted lines).
     pub fn retrieval_mode(&self) -> crate::config::ResponseMode {
         self.config.retrieval.response_mode

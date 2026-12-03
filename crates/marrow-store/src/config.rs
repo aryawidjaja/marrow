@@ -79,6 +79,79 @@ pub struct RetrievalConfig {
     pub response_mode: ResponseMode,
 }
 
+/// Whether storing asks a model to extract typed facts (`[enrich]`). Off sends nothing anywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EnrichMode {
+    #[default]
+    Off,
+    Llm,
+}
+
+impl EnrichMode {
+    fn parse(s: &str) -> Option<EnrichMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(EnrichMode::Off),
+            "llm" | "on" => Some(EnrichMode::Llm),
+            _ => None,
+        }
+    }
+}
+
+/// LLM-assisted storing: an OpenAI-compatible chat-completions endpoint that `marrow import`
+/// sends turns to when `mode = "llm"`. The key itself lives only in the environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnrichConfig {
+    pub mode: EnrichMode,
+    /// Base URL of the API; `/chat/completions` is appended.
+    pub base_url: String,
+    pub model: String,
+    /// Name of the environment variable holding the API key.
+    pub api_key_env: String,
+}
+
+impl Default for EnrichConfig {
+    fn default() -> Self {
+        EnrichConfig {
+            mode: EnrichMode::Off,
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            model: "anthropic/claude-haiku-5.5".to_string(),
+            api_key_env: "MARROW_LLM_API_KEY".to_string(),
+        }
+    }
+}
+
+impl EnrichConfig {
+    /// The mode in force: `MARROW_ENRICH=off|llm` wins over the config.
+    pub fn effective_mode(&self) -> EnrichMode {
+        self.mode_given(std::env::var("MARROW_ENRICH").ok().as_deref())
+    }
+
+    fn mode_given(&self, env: Option<&str>) -> EnrichMode {
+        env.and_then(EnrichMode::parse).unwrap_or(self.mode)
+    }
+
+    /// The API key and the variable it came from: `api_key_env`, then `OPENROUTER_API_KEY`, then
+    /// `OPENAI_API_KEY`. `None` is fine for local endpoints that need no key.
+    pub fn api_key(&self) -> Option<(String, String)> {
+        [
+            self.api_key_env.as_str(),
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+        ]
+        .into_iter()
+        .find_map(|name| {
+            let key = std::env::var(name).ok().filter(|k| !k.trim().is_empty())?;
+            Some((name.to_string(), key))
+        })
+    }
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
 /// Per-store configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -96,6 +169,9 @@ pub struct Config {
     /// Retrieval / response rendering.
     #[serde(default)]
     pub retrieval: RetrievalConfig,
+    /// LLM-assisted storing. Left out of the file while it is all defaults (off).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub enrich: EnrichConfig,
 }
 
 impl Default for Config {
@@ -106,6 +182,7 @@ impl Default for Config {
             embedding: EmbeddingConfig::default(),
             consolidation: ConsolidationConfig::default(),
             retrieval: RetrievalConfig::default(),
+            enrich: EnrichConfig::default(),
         }
     }
 }
@@ -137,6 +214,7 @@ mod tests {
             },
             consolidation: ConsolidationConfig::default(),
             retrieval: RetrievalConfig::default(),
+            enrich: EnrichConfig::default(),
         };
         let parsed = Config::from_toml(&c.to_toml()).unwrap();
         assert_eq!(c, parsed);
@@ -172,5 +250,21 @@ mod tests {
         };
         let parsed = Config::from_toml(&c.to_toml()).unwrap();
         assert_eq!(parsed.retrieval.response_mode, ResponseMode::Snippet);
+    }
+
+    #[test]
+    fn enrich_is_off_and_unwritten_by_default_and_the_env_wins() {
+        let c = Config::from_toml("project_id = \"x\"\n").unwrap();
+        assert_eq!(c.enrich, EnrichConfig::default());
+        assert!(!c.to_toml().contains("enrich"));
+
+        let on = Config::from_toml("project_id = \"x\"\n[enrich]\nmode = \"llm\"\n").unwrap();
+        assert_eq!(on.enrich.mode, EnrichMode::Llm);
+        assert_eq!(on.enrich.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(Config::from_toml(&on.to_toml()).unwrap(), on);
+        assert_eq!(on.enrich.mode_given(Some("off")), EnrichMode::Off);
+        assert_eq!(c.enrich.mode_given(Some("llm")), EnrichMode::Llm);
+        assert_eq!(on.enrich.mode_given(Some("garbage")), EnrichMode::Llm);
+        assert_eq!(on.enrich.mode_given(None), EnrichMode::Llm);
     }
 }
