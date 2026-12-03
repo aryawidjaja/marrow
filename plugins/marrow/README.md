@@ -30,6 +30,7 @@ automatic coordination stays off.
 | `PostToolUse` hook | Records the edit so other sessions see it, and renews this session's claim |
 | `Stop` hook | Releases claims and saves anything durable from the session |
 | `/marrow:marrow-save` | Save this session's decisions on demand |
+| `/marrow:marrow-enrich on\|off\|status` | Switch LLM-assisted storing (runs `marrow enrich`) |
 
 ## Turning it off
 

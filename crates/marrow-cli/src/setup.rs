@@ -19,6 +19,8 @@ const DISTILL: &str = include_str!("../../../integrations/claude-code/hooks/marr
 const RELEASE: &str = include_str!("../../../integrations/claude-code/hooks/marrow-release.sh");
 const SETTINGS: &str = include_str!("../../../integrations/claude-code/settings.example.json");
 const MARROW_SAVE: &str = include_str!("../../../integrations/claude-code/commands/marrow-save.md");
+const MARROW_ENRICH: &str =
+    include_str!("../../../integrations/claude-code/commands/marrow-enrich.md");
 
 /// The rules that hold for every agent, whatever it is running in. Every session pays for this
 /// block on every turn, so it states each rule once and leaves the detail to the tool schemas.
@@ -565,13 +567,19 @@ fn install(
         wire_hooks(base, &settings, &settings_src, label, out)?;
     }
 
-    // 4) Drop the /marrow-save slash command.
+    // 4) Drop the /marrow-save and /marrow-enrich slash commands.
     let commands_dir = base.join("commands");
     fs::create_dir_all(&commands_dir).map_err(|e| e.to_string())?;
     fs::write(commands_dir.join("marrow-save.md"), MARROW_SAVE).map_err(|e| e.to_string())?;
+    fs::write(commands_dir.join("marrow-enrich.md"), MARROW_ENRICH).map_err(|e| e.to_string())?;
     writeln!(
         out,
         "  command     -> {label}/commands/marrow-save.md (/marrow-save)"
+    )
+    .ok();
+    writeln!(
+        out,
+        "  command     -> {label}/commands/marrow-enrich.md (/marrow-enrich on|off|status)"
     )
     .ok();
 
@@ -874,6 +882,7 @@ pub fn uninstall(
     let _ = fs::remove_file(base.join("settings.marrow.json"));
 
     let command_gone = fs::remove_file(base.join("commands/marrow-save.md")).is_ok();
+    let _ = fs::remove_file(base.join("commands/marrow-enrich.md"));
     let _ = fs::remove_dir(base.join("commands"));
     report(out, "command", command_gone, "/marrow-save");
     let _ = fs::remove_file(base.join(".marrow-version"));
