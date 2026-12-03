@@ -51,6 +51,7 @@ pub enum Cmd {
     },
     /// Bulk-load conversation turns from JSONL (`-` = stdin), one memory per line:
     /// `{"id", "text", "occurred_at"?, "speaker"?, "role"?}`. Re-importing an id is a no-op.
+    /// Writes to `--root` itself (creating its store), never to a parent directory's store.
     Import {
         #[arg(long)]
         jsonl: PathBuf,
@@ -2125,7 +2126,10 @@ fn import(
     out: &mut impl Write,
 ) -> Result<(), String> {
     use std::io::BufRead;
-    let store = open(root)?;
+    // Bulk writes go to exactly `--root`, never to an ancestor's store (a run under $HOME would
+    // otherwise land in ~/.marrow): create the store here if it is missing.
+    let store = Store::init(root).map_err(|e| e.to_string())?;
+    store.set_viewer(None, "cli");
     let reader: Box<dyn BufRead> = if path.as_os_str() == "-" {
         Box::new(std::io::stdin().lock())
     } else {

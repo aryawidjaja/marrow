@@ -849,6 +849,19 @@ fn search_json(root: &std::path::Path, args: &[&str]) -> serde_json::Value {
 }
 
 #[test]
+fn import_never_writes_into_a_parent_store() {
+    let dir = tempfile::tempdir().unwrap();
+    ok(dir.path(), &["init"]);
+    let child = dir.path().join("run");
+    std::fs::create_dir(&child).unwrap();
+    let file = turns_jsonl(&child);
+    let out = ok(&child, &["import", "--jsonl", file.to_str().unwrap()]);
+    assert_eq!(out.trim(), "imported 3, skipped 0");
+    assert!(child.join(".marrow").is_dir(), "store created at --root");
+    assert!(!ok(dir.path(), &["history"]).contains("imported"));
+}
+
+#[test]
 fn import_is_idempotent_on_the_turn_id() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
