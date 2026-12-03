@@ -939,6 +939,14 @@ impl Store {
         Ok(Some(self.hydrate(&row)?))
     }
 
+    /// The memories recorded at the same moment as `id` and visible under `q`, in insertion order:
+    /// for an imported turn, all of its passages. Lets a passage hit be widened to its whole turn.
+    pub fn same_moment(&self, id: &str, q: &Query) -> Result<Vec<Memory>, Error> {
+        let scoped = self.scoped(&Self::search_scope(q));
+        let rows = index::same_moment(&self.conn, id, &scoped, &util::now_rfc3339())?;
+        rows.iter().map(|r| self.hydrate(r)).collect()
+    }
+
     /// Reconstruct a [`Memory`] from an index row by parsing its `doc` column, with no disk access.
     /// Rows with an empty `doc` fall back to the exported markdown file (see `IndexRow::doc`).
     fn hydrate(&self, row: &IndexRow) -> Result<Memory, Error> {

@@ -55,6 +55,11 @@ pub enum Cmd {
         /// JSON: merge passages of the same turn into one result, in passage order.
         #[arg(long, requires = "json")]
         group_turns: bool,
+        /// JSON: spend up to N tokens of the budget on whole turns, taken in rank order from the
+        /// best-ranked hits; the rest of the budget is filled with passages as usual.
+        /// Implies --group-turns. 0 = off.
+        #[arg(long, requires = "json", default_value_t = 0)]
+        whole_turn_tokens: usize,
     },
     /// Bulk-load conversation turns from JSONL (`-` = stdin), one memory per line:
     /// `{"id", "text", "occurred_at"?, "speaker"?, "role"?}`. Re-importing an id is a no-op.
@@ -732,6 +737,7 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             json,
             chronological,
             group_turns,
+            whole_turn_tokens,
         } => {
             let store = open(&cli.root)?;
             let mut q = filter.to_query();
@@ -741,7 +747,12 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             }
             let hits = store.search(&text, &q).map_err(|e| e.to_string())?;
             if json {
-                let evidence = search_json(&store, &hits, &filter, chronological, group_turns);
+                let layout = Layout {
+                    chronological,
+                    group_turns: group_turns || whole_turn_tokens > 0,
+                    whole_turn_tokens,
+                };
+                let evidence = search_json(&store, &hits, &filter, layout);
                 writeln!(out, "{evidence}").ok();
             } else {
                 print_memories(&hits, out);
@@ -2201,43 +2212,104 @@ fn build_memory(
     }
 }
 
+/// How `search --json` lays out what it selects.
+#[derive(Clone, Copy)]
+struct Layout {
+    chronological: bool,
+    group_turns: bool,
+    whole_turn_tokens: usize,
+}
+
 /// The benchmark-harness search shape: hits packed greedily into `--max-tokens` (one that would
-/// overflow is skipped, smaller ones after it still fit), at most `--limit` of them. Selection is
-/// always by relevance; `group_turns` and `chronological` only change how the selection is laid out.
+/// overflow is skipped, smaller ones after it still fit), at most `--limit` results. Selection is
+/// always by relevance. `whole_turn_tokens` first spends up to that many tokens on the whole turns of
+/// the best-ranked hits (rank small, return big), then passages fill the rest; `group_turns` and
+/// `chronological` only change the layout.
 fn search_json(
     store: &Store,
     hits: &[Memory],
     filter: &FilterArgs,
-    chronological: bool,
-    group_turns: bool,
+    layout: Layout,
 ) -> serde_json::Value {
+    let turn = |m: &Memory| m.frontmatter.provenance.sources.first().cloned();
+    let derived = |m: &Memory| m.frontmatter.tags.iter().any(|t| t == enrich::DERIVED);
+    let cost_of = |text: &str| marrow_store::query::estimate_tokens(text);
     let mut used = 0;
-    let mut picked: Vec<&Memory> = Vec::new();
+    let mut units = 0;
+    let mut picked: Vec<Memory> = Vec::new();
+    let mut whole: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut histories = std::collections::HashMap::new();
     let mut labels = std::collections::HashMap::new();
+    if layout.whole_turn_tokens > 0 {
+        // Pass 1: whole turns, in rank order, within their own allowance and the budget.
+        let mut spent = 0;
+        let pool = filter.limit.unwrap_or(hits.len()).min(hits.len());
+        for m in &hits[..pool] {
+            let Some(t) = turn(m).filter(|_| !derived(m)) else {
+                continue;
+            };
+            if whole.contains(&t) {
+                continue;
+            }
+            let mut parts: Vec<Memory> = store
+                .same_moment(&m.frontmatter.id, &filter.to_query())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|x| !derived(x) && turn(x).as_ref() == Some(&t))
+                .collect();
+            if parts.len() < 2 {
+                continue; // a one-passage turn is already whole; pass 2 takes it
+            }
+            parts.sort_by_key(passage_index);
+            let refs: Vec<&Memory> = parts.iter().collect();
+            let cost = cost_of(&joined_passages(&refs));
+            if spent + cost > layout.whole_turn_tokens
+                || filter.max_tokens.is_some_and(|max| used + cost > max)
+                || filter.limit.is_some_and(|n| units >= n)
+            {
+                continue;
+            }
+            spent += cost;
+            used += cost;
+            units += 1;
+            whole.insert(t);
+            picked.extend(parts);
+        }
+    }
+    // Pass 2: passages and derived items, in rank order, into what is left of the budget.
     for m in hits {
-        if filter.limit.is_some_and(|n| picked.len() >= n) {
+        if filter.limit.is_some_and(|n| units >= n) {
             break;
+        }
+        let t = turn(m).filter(|_| !derived(m));
+        if t.as_ref().is_some_and(|t| whole.contains(t)) {
+            continue; // already returned in full
         }
         let label = validity_label(store, filter, m, &mut histories);
         let cost = match &label {
-            Some(l) => marrow_store::query::estimate_tokens(&format!("{l}{}", m.body.trim_end())),
-            None => marrow_store::query::estimate_tokens(m.body.trim_end()),
+            Some(l) => cost_of(&format!("{l}{}", m.body.trim_end())),
+            None => cost_of(m.body.trim_end()),
         };
         if filter.max_tokens.is_some_and(|max| used + cost > max) {
             continue;
         }
+        let new_unit = !layout.group_turns
+            || t.as_ref().is_none_or(|t| {
+                !picked
+                    .iter()
+                    .any(|x| !derived(x) && turn(x).as_ref() == Some(t))
+            });
+        units += usize::from(new_unit);
         used += cost;
-        picked.push(m);
         if let Some(l) = label {
-            labels.insert(m.frontmatter.id.as_str(), l);
+            labels.insert(m.frontmatter.id.clone(), l);
         }
+        picked.push(m.clone());
     }
-    let turn = |m: &Memory| m.frontmatter.provenance.sources.first().cloned();
-    let derived = |m: &Memory| m.frontmatter.tags.iter().any(|t| t == enrich::DERIVED);
+    let (chronological, group_turns) = (layout.chronological, layout.group_turns);
     // Each group: one turn's passages (or one memory), at the place of its best-ranked member.
     let mut groups: Vec<Vec<&Memory>> = Vec::new();
-    for m in picked {
+    for m in &picked {
         // A derived item cites its turn but is its own note, never a passage of it.
         match turn(m).filter(|_| group_turns && !derived(m)) {
             Some(t) => match groups

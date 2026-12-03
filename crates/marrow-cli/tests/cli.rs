@@ -965,6 +965,74 @@ fn search_json_groups_a_turns_passages_and_orders_by_time() {
 }
 
 #[test]
+fn search_json_whole_turns_returns_the_turn_a_passage_came_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let text = "We repaint the hallway walls in a soft grey colour this spring.\n\
+                The kitchen tiles stay white because the landlord said so last year.\n\
+                Our heron net covers the garden pond after the fish went missing.";
+    let line = serde_json::json!({"id": "t1", "text": text, "role": "user",
+        "occurred_at": "2024-04-01T12:00:00Z"});
+    let other = serde_json::json!({"id": "t2", "text": "A heron visited the pond again today.",
+        "role": "user", "occurred_at": "2024-04-02T12:00:00Z"});
+    let file = root.join("t.jsonl");
+    std::fs::write(&file, format!("{line}\n{other}\n")).unwrap();
+    ok(
+        root,
+        &[
+            "import",
+            "--jsonl",
+            file.to_str().unwrap(),
+            "--chunk-tokens",
+            "16",
+        ],
+    );
+
+    let passage = search_json(root, &["heron"]);
+    let hit = |v: &serde_json::Value, id: &str| {
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["sources"][0]["sourceId"] == id)
+            .map(|r| r["content"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+    assert!(!hit(&passage, "t1").contains("hallway"), "{passage}");
+    let whole = search_json(root, &["--whole-turn-tokens", "4000", "heron"]);
+    let t1 = hit(&whole, "t1");
+    assert!(
+        t1.starts_with("user: We repaint the hallway") && t1.ends_with("went missing."),
+        "{t1}"
+    );
+    assert_eq!(t1.matches("user: ").count(), 1, "{t1}");
+    assert_eq!(
+        whole["results"].as_array().unwrap().len(),
+        2,
+        "one result per turn"
+    );
+    // An allowance too small for the whole turn leaves the passage that matched.
+    let small = search_json(root, &["--whole-turn-tokens", "5", "heron"]);
+    assert!(!hit(&small, "t1").contains("hallway"), "{small}");
+    // A budget too small for the whole turn falls back to the passage that matched.
+    let tight = search_json(
+        root,
+        &[
+            "--whole-turn-tokens",
+            "4000",
+            "--max-tokens",
+            "30",
+            "heron net garden pond",
+        ],
+    );
+    assert!(
+        tight["usedEvidenceTokens"].as_u64().unwrap() <= 30,
+        "{tight}"
+    );
+}
+
+#[test]
 fn import_is_idempotent_on_the_turn_id() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

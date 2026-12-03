@@ -686,6 +686,26 @@ pub fn adjacent(
     rows.collect()
 }
 
+/// Every memory visible under `q` with exactly the same `valid_from` as `id`, in insertion order:
+/// the passages of one imported turn (and the notes that cite it) share their turn's time.
+pub fn same_moment(
+    conn: &Connection,
+    id: &str,
+    q: &Query,
+    now: &str,
+) -> rusqlite::Result<Vec<IndexRow>> {
+    let (where_sql, mut binds) = filters(q, now);
+    let join = if where_sql.is_empty() { "WHERE" } else { "AND" };
+    binds.push(id.to_string());
+    let sql = format!(
+        "SELECT {COLS} FROM memories m {where_sql} {join} m.valid_from = \
+         (SELECT valid_from FROM memories WHERE id = ?) ORDER BY m.rid"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_from)?;
+    rows.collect()
+}
+
 /// Structured query.
 pub fn query(conn: &Connection, q: &Query, now: &str) -> rusqlite::Result<Vec<IndexRow>> {
     let (where_sql, binds) = filters(q, now);
