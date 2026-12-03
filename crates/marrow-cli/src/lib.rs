@@ -55,6 +55,9 @@ pub enum Cmd {
     Import {
         #[arg(long)]
         jsonl: PathBuf,
+        /// Split turns longer than this many tokens into passages (each cites its turn). 0 = never.
+        #[arg(long, default_value_t = 0)]
+        chunk_tokens: usize,
     },
     /// Validate every stored memory against its schema.
     Validate,
@@ -707,7 +710,10 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             }
             Ok(())
         }
-        Cmd::Import { jsonl } => import(&cli.root, &jsonl, out),
+        Cmd::Import {
+            jsonl,
+            chunk_tokens,
+        } => import(&cli.root, &jsonl, chunk_tokens, out),
         Cmd::Validate => {
             let store = open(&cli.root)?;
             let mut problems = 0;
@@ -2123,6 +2129,7 @@ const IMPORT_BATCH: usize = 5000;
 fn import(
     root: &std::path::Path,
     path: &std::path::Path,
+    chunk_tokens: usize,
     out: &mut impl Write,
 ) -> Result<(), String> {
     use std::io::BufRead;
@@ -2144,8 +2151,10 @@ fn import(
         if line.trim().is_empty() {
             continue;
         }
-        batch.push(turn_memory(&line).map_err(|e| format!("line {}: {e}", n + 1))?);
-        if batch.len() == IMPORT_BATCH {
+        batch.extend(
+            turn_memories(&line, chunk_tokens).map_err(|e| format!("line {}: {e}", n + 1))?,
+        );
+        if batch.len() >= IMPORT_BATCH {
             total += batch.len();
             fresh += store.import(&mut batch).map_err(|e| e.to_string())?;
             batch.clear();
@@ -2169,8 +2178,9 @@ fn import(
     Ok(())
 }
 
-/// One JSONL turn as an (unsaved) fact: `"{speaker} ({role}): {text}"`, valid from `occurred_at`.
-fn turn_memory(line: &str) -> Result<Memory, String> {
+/// One JSONL turn as (unsaved) facts: `"{speaker} ({role}): {text}"`, valid from `occurred_at`.
+/// A turn over `chunk_tokens` becomes one fact per passage, each citing the turn.
+fn turn_memories(line: &str, chunk_tokens: usize) -> Result<Vec<Memory>, String> {
     let v: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     let field = |k: &str| {
         v.get(k)
@@ -2183,29 +2193,86 @@ fn turn_memory(line: &str) -> Result<Memory, String> {
     if id.is_empty() || text.is_empty() {
         return Err("needs non-empty \"id\" and \"text\"".into());
     }
-    let body = match (field("speaker"), field("role")) {
-        (s, r) if s.is_empty() && r.is_empty() => text,
-        (s, r) if r.is_empty() => format!("{s}: {text}"),
-        (s, r) if s.is_empty() => format!("{r}: {text}"),
-        (s, r) => format!("{s} ({r}): {text}"),
+    let who = match (field("speaker"), field("role")) {
+        (s, r) if s.is_empty() && r.is_empty() => String::new(),
+        (s, r) if r.is_empty() => format!("{s}: "),
+        (s, r) if s.is_empty() => format!("{r}: "),
+        (s, r) => format!("{s} ({r}): "),
     };
-    let mut m = build_memory(
-        MemoryKind::Fact,
-        None,
-        None,
-        None,
-        "import".into(),
-        vec![],
-        body,
-    );
-    m.frontmatter.provenance.sources = vec![id];
-    let at = field("occurred_at");
-    if !at.is_empty() {
-        let at = parse_rfc3339(&at)?;
-        m.frontmatter.created_at = at.clone();
-        m.frontmatter.valid_from = Some(at);
+    let at = match field("occurred_at") {
+        a if a.is_empty() => None,
+        a => Some(parse_rfc3339(&a)?),
+    };
+    let parts = if chunk_tokens == 0 {
+        vec![text]
+    } else {
+        passages(&text, chunk_tokens)
+    };
+    Ok(parts
+        .into_iter()
+        .enumerate()
+        .map(|(k, part)| {
+            let mut m = build_memory(
+                MemoryKind::Fact,
+                None,
+                None,
+                None,
+                "import".into(),
+                vec![],
+                format!("{who}{part}"),
+            );
+            m.frontmatter.provenance.sources = vec![id.clone()];
+            if k > 0 {
+                m.frontmatter.provenance.sources.push(format!("{id}#p{k}"));
+            }
+            if let Some(at) = &at {
+                m.frontmatter.created_at = at.clone();
+                m.frontmatter.valid_from = Some(at.clone());
+            }
+            m
+        })
+        .collect())
+}
+
+/// Split `text` into passages of at most about `max` tokens, on line breaks, then sentence ends,
+/// then spaces, so a hit can cite the part of a long turn that matched instead of all of it.
+fn passages(text: &str, max: usize) -> Vec<String> {
+    let max_chars = max.max(16) * 4;
+    let mut units: Vec<&str> = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut rest = line;
+        while rest.chars().count() > max_chars {
+            let cut = rest
+                .char_indices()
+                .nth(max_chars)
+                .map_or(rest.len(), |(i, _)| i);
+            let head = &rest[..cut];
+            let at = head
+                .rfind(". ")
+                .map(|i| i + 2)
+                .or_else(|| head.rfind(' ').map(|i| i + 1))
+                .filter(|&i| i > 0)
+                .unwrap_or(cut);
+            units.push(&rest[..at]);
+            rest = &rest[at..];
+        }
+        units.push(rest);
     }
-    Ok(m)
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for u in units {
+        if !cur.is_empty() && cur.chars().count() + 1 + u.chars().count() > max_chars {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push('\n');
+        }
+        cur.push_str(u.trim_end());
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn print_memories(hits: &[Memory], out: &mut impl Write) {

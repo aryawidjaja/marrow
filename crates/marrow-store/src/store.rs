@@ -657,7 +657,9 @@ impl Store {
                     message: "an imported memory needs a source id".into(),
                 }])
             })?;
-            let id = format!("imp_{}", hex::encode(&Sha256::digest(source)[..12]));
+            // A passage of a split turn carries `turn#pN` as a second source: same turn, own id.
+            let key = m.frontmatter.provenance.sources.get(1).unwrap_or(source);
+            let id = format!("imp_{}", hex::encode(&Sha256::digest(key)[..12]));
             if !seen.insert(id.clone()) || index::path_of(&self.conn, &id)?.is_some() {
                 continue;
             }

@@ -862,6 +862,40 @@ fn import_never_writes_into_a_parent_store() {
 }
 
 #[test]
+fn import_splits_long_turns_into_passages_citing_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let long = (0..40)
+        .map(|i| format!("Sentence {i} about the garden."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let line = serde_json::json!({"id": "t1", "text": format!("{long}\nThe pond needs a heron net."),
+        "role": "assistant", "occurred_at": "2024-04-01T12:00:00Z"});
+    let file = root.join("long.jsonl");
+    std::fs::write(&file, format!("{line}\n")).unwrap();
+    let f = file.to_str().unwrap();
+    let out = ok(root, &["import", "--jsonl", f, "--chunk-tokens", "40"]);
+    let n: usize = out
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(',')
+        .parse()
+        .unwrap();
+    assert!(n >= 7, "{out}");
+    assert!(ok(root, &["import", "--jsonl", f, "--chunk-tokens", "40"]).starts_with("imported 0"));
+    let hits = search_json(root, &["heron"]);
+    let first = &hits["results"][0];
+    assert_eq!(first["sources"][0]["sourceId"], "t1");
+    let content = first["content"].as_str().unwrap();
+    assert!(
+        content.starts_with("assistant: ") && content.contains("heron") && content.len() < 200,
+        "{content}"
+    );
+}
+
+#[test]
 fn import_is_idempotent_on_the_turn_id() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
