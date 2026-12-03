@@ -254,11 +254,21 @@ fn parse_items(reply: &str, turns: &[Turn]) -> Option<(Vec<Memory>, usize)> {
     for item in items {
         let field = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or("").trim();
         let (kind, text) = (field("type"), field("text"));
-        let slot: String = field("slot").to_lowercase().chars().take(80).collect();
+        let slot: String = field("slot")
+            .to_lowercase()
+            .chars()
+            .take(marrow_memdocs::validate::TOPIC_MAX)
+            .collect();
         let Some(turn) = by_id.get(field("source")) else {
             continue;
         };
-        if !TYPES.contains(&kind) || slot.is_empty() || text.is_empty() || text.contains('\n') {
+        // The slot becomes the memory's topic: one short line, or the store rejects the whole import.
+        if !TYPES.contains(&kind)
+            || slot.is_empty()
+            || slot.contains('\n')
+            || text.is_empty()
+            || text.contains('\n')
+        {
             continue;
         }
         // What an assistant turn says is advice, whatever the model called it.
@@ -421,6 +431,17 @@ mod tests {
         assert_eq!(fm.valid_from, turns[0].at);
         assert_eq!(items[1].body, "Assistant advised: The target is 90%.");
         assert!(items[1].frontmatter.tags.contains(&ASSISTANT.to_string()));
+
+        // A slot past the store's topic limit is cut to fit instead of failing the import.
+        let long = format!(
+            r#"{{"items": [{{"type":"state","slot":"{}","text":"User said z.","source":"t1"}}]}}"#,
+            "a".repeat(60)
+        );
+        let (items, _) = parse_items(&long, &turns).unwrap();
+        assert_eq!(
+            items[0].frontmatter.topic.as_deref().map(str::len),
+            Some(48)
+        );
 
         assert!(parse_items("sorry, I cannot", &turns).is_none());
         assert!(parse_items(r#"{"items": [{"type": "sta"#, &turns).is_none());
