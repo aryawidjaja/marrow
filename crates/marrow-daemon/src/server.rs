@@ -480,6 +480,9 @@ impl Daemon {
         }
 
         // Room: explicit / reply's / by topic / the DM room of this exact participant set.
+        // A closed room is never picked by topic or participants: a new question would land
+        // where nobody is woken until a person posts. It opens a fresh room instead; the closed
+        // one stays reachable by its id.
         let room = match room_id {
             Some(id) => {
                 let p: Option<String> = tx
@@ -508,7 +511,7 @@ impl Daemon {
                         None,
                         tx.query_row(
                             "SELECT room FROM rooms WHERE project = ?1 AND topic = ?2 COLLATE NOCASE
-                             ORDER BY last_ts DESC LIMIT 1",
+                             AND closed = 0 ORDER BY last_ts DESC LIMIT 1",
                             params![r.project, tp],
                             |x| x.get::<_, String>(0),
                         )
@@ -530,7 +533,7 @@ impl Daemon {
                         let ex = tx
                             .query_row(
                                 "SELECT room FROM rooms WHERE project = ?1 AND topic IS NULL AND members_key = ?2
-                                 ORDER BY last_ts DESC LIMIT 1",
+                                 AND closed = 0 ORDER BY last_ts DESC LIMIT 1",
                                 params![r.project, key],
                                 |x| x.get::<_, String>(0),
                             )
@@ -614,6 +617,14 @@ impl Daemon {
                 tx.execute("UPDATE rooms SET closed = 1 WHERE room = ?1", params![room])
                     .map_err(db_err)?;
             }
+        } else {
+            // Speaking again without `close` takes the sender's own close back. Otherwise the
+            // answer to its new question, sent with `close`, would shut the room and wake no one.
+            tx.execute(
+                "UPDATE room_members SET closed = 0 WHERE room = ?1 AND session = ?2",
+                params![room, r.from],
+            )
+            .map_err(db_err)?;
         }
 
         let kind = guard::classify(&r.body);
@@ -1567,6 +1578,70 @@ mod tests {
                 x.get::<_, bool>(0)
             })
             .unwrap());
+    }
+
+    #[test]
+    fn a_closed_room_is_not_reused_for_a_new_question() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
+        let close = |from: &str, room: &str, body: &str| {
+            let mut m = msg(from, &[], body);
+            m.room = Some(room.into());
+            m.close = true;
+            t.d.send(m).unwrap();
+        };
+        // The DM room of a and b, closed by both.
+        let (dm, _) =
+            t.d.send(msg(&a.session, &[&b.session], "Is the parser merged"))
+                .unwrap();
+        close(&b.session, &dm.room, "Merged in the last release, closing");
+        close(&a.session, &dm.room, "Parser question settled, closing");
+        let (again, jobs) =
+            t.d.send(msg(&a.session, &[&b.session], "Which lexer tests cover it"))
+                .unwrap();
+        assert_ne!(again.room, dm.room, "a closed DM room must not be reused");
+        assert_eq!(woken(&jobs), vec![b.session.clone()]);
+        // The same for a room found by its topic.
+        let topic = |body: &str| {
+            let mut m = msg(&a.session, &[&b.session], body);
+            m.topic = Some("schema".into());
+            t.d.send(m).unwrap()
+        };
+        let (first, _) = topic("Which schema version ships");
+        close(&b.session, &first.room, "Version 7 ships, closing");
+        close(&a.session, &first.room, "Schema version settled, closing");
+        let (second, jobs) = topic("Does version 7 need a migration");
+        assert_ne!(second.room, first.room);
+        assert_eq!(woken(&jobs), vec![b.session.clone()]);
+        // An open room is still reused.
+        assert_eq!(topic("And a rollback script").0.room, second.room);
+    }
+
+    #[test]
+    fn asking_again_takes_your_own_close_back() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
+        let (r, _) =
+            t.d.send(msg(&a.session, &[&b.session], "Ship the release notes"))
+                .unwrap();
+        let in_room = |from: &str, body: &str, close: bool| {
+            let mut m = msg(from, &[], body);
+            m.room = Some(r.room.clone());
+            m.close = close;
+            t.d.send(m).unwrap().1
+        };
+        in_room(&a.session, "Notes are merged, closing from my side", true);
+        // a comes back with a question; b's closing answer must still reach it.
+        assert_eq!(
+            woken(&in_room(&a.session, "Which tag do they go under", false)),
+            vec![b.session.clone()]
+        );
+        assert_eq!(
+            woken(&in_room(&b.session, "Under v1.0.2, closing", true)),
+            vec![a.session.clone()]
+        );
     }
 
     #[test]

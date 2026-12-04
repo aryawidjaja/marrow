@@ -1,5 +1,15 @@
 //! opencode HTTP server: `POST {base_url}/api/session/{id}/prompt` with one text part.
 //! OWNER: W1-D2.
+//!
+//! NOT REACHABLE YET: nothing builds a `WakeAddress::OpencodeHttp`, so opencode sessions are
+//! never pushed. The route is real (opencode.ai/docs/server), but an MCP server cannot learn where
+//! to send it. opencode starts a local MCP server with its own inherited environment plus the
+//! configured `environment` entries (opencode.ai/docs/mcp-servers); it sets no variable naming its
+//! server URL or port, and the server answers 401 without a password or pairing token that is
+//! not exposed either. Only the session id reaches us, per tool call, in
+//! `params._meta["ai.opencode/sessionID"]`. Until opencode gives MCP servers (or a plugin) the URL
+//! and a credential, guessing a port would push prompts at whatever listens there, so opencode
+//! stays on `HookOnly` and reads its messages with `mem_inbox`.
 use super::{WakeOutcome, Waker};
 use crate::protocol::{Envelope, Priority, WakeAddress};
 use std::time::Duration;

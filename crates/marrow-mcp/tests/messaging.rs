@@ -209,6 +209,26 @@ fn two_sessions_talk_through_mcp() {
     );
     assert_eq!(who.lines().count(), 3, "{who}");
 
+    // An agent that never acks still gets new mail at its turn boundary, however much handled
+    // mail sits before it in the inbox.
+    let fyi = |body: String| {
+        as_session(Some("/tmp/marrow-test-a.sock"), pa.id());
+        call(
+            root,
+            "mem_ask",
+            json!({"to": ["claude-marrow-3"], "body": body, "expects_reply": false}),
+        );
+        as_session(None, pc.id());
+    };
+    for i in 0..200 {
+        fyi(format!("build {i} is green"));
+    }
+    let n = messaging::turn_notice(&project, Vendor::ClaudeCode, None).expect("notice");
+    assert!(n.contains("more in mem_inbox"), "{n}");
+    fyi("the release branch is cut".into());
+    let n = messaging::turn_notice(&project, Vendor::ClaudeCode, None).expect("new mail is shown");
+    assert!(n.contains("the release branch is cut"), "{n}");
+
     // Daemon gone: the ledger channel takes over.
     stop_tx.write_all(b"x").unwrap();
     srv.join().unwrap();

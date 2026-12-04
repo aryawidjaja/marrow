@@ -31,6 +31,8 @@ pub const TOOLS: &[&str] = &["mem_ask", "mem_reply", "mem_inbox", "mem_rooms", "
 const INDEX_BODY_CHARS: usize = 300;
 /// Most lines the turn-boundary hook may inject.
 const NOTICE_LINES: usize = 5;
+/// Unread messages the turn-boundary hook looks at (the daemon's page limit).
+const NOTICE_WINDOW: u32 = 200;
 
 pub fn definitions() -> Vec<Value> {
     let def = |name: &str, desc: &str, schema: Value| json!({"name": name, "description": desc, "inputSchema": schema});
@@ -147,6 +149,8 @@ pub fn vendor_from(name: &str) -> Vendor {
 
 /// How this process can be woken, from what its agent exported. The Claude socket is only trusted
 /// for a Claude session: another agent started from a Claude shell inherits that variable.
+/// opencode is `HookOnly` on purpose: it exports neither its server URL nor a credential to MCP
+/// servers (see `marrow_daemon::wake::opencode`), and a guessed address would be worse than none.
 pub fn wake_from_env(vendor: Vendor, external_id: Option<&str>) -> WakeAddress {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     match vendor {
@@ -701,7 +705,11 @@ pub fn render_who(sessions: &[SessionInfo], me: Option<&str>) -> String {
             WakeAddress::ClaudeSocket { .. } => "push",
             WakeAddress::CodexAppServer { .. } => "push",
             WakeAddress::OpencodeHttp { .. } => "push",
-            WakeAddress::HookOnly => "next turn",
+            // Hooks deliver at the next turn; a vendor Marrow has no hooks for sees mem_inbox only.
+            WakeAddress::HookOnly if matches!(s.vendor, Vendor::ClaudeCode | Vendor::Codex) => {
+                "next turn"
+            }
+            WakeAddress::HookOnly => "reads mem_inbox",
         };
         let you = if Some(s.session.as_str()) == me {
             ", you"
@@ -755,21 +763,36 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
     if me.project != project || !client::valid_session_id(&me.session) {
         return None;
     }
-    let msgs = messages(
-        rpc(Request::Inbox {
-            session: me.session.clone(),
-            room: None,
-            limit: Some(200),
-        })
-        .ok()?,
-    )
-    .ok()?;
+    let unread = || {
+        messages(
+            rpc(Request::Inbox {
+                session: me.session.clone(),
+                room: None,
+                limit: Some(NOTICE_WINDOW),
+            })
+            .ok()?,
+        )
+        .ok()
+    };
+    let mut msgs = unread()?;
     let mark = marrow_daemon::paths::run_dir().join("shown");
     let file = mark.join(&me.session);
     let shown: i64 = std::fs::read_to_string(&file)
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
+    // The inbox is read oldest first from the ack cursor, and nothing makes an agent ack. Once a
+    // full window of already-handled mail sits there, newer messages would never be seen here.
+    // ponytail: ack what this hook has already dealt with to move the window on; give `Inbox` an
+    // `after` id if hooks should ever leave the agent's cursor alone.
+    if msgs.len() == NOTICE_WINDOW as usize && msgs.last().is_some_and(|m| m.id <= shown) {
+        rpc(Request::Ack {
+            session: me.session.clone(),
+            until: shown,
+        })
+        .ok()?;
+        msgs = unread()?;
+    }
     let fresh: Vec<&Message> = msgs
         .iter()
         .filter(|m| m.id > shown && m.kind == MsgKind::Normal)
@@ -845,6 +868,10 @@ mod tests {
         assert_eq!(vendor_from("claude-code"), Vendor::ClaudeCode);
         assert_eq!(vendor_from("codex-mcp-client"), Vendor::Codex);
         assert_eq!(vendor_from("whatever"), Vendor::Other);
+        // No push address is invented for a vendor that does not export one.
+        for v in [Vendor::Opencode, Vendor::Cursor, Vendor::Other] {
+            assert_eq!(wake_from_env(v, Some("ses_1")), WakeAddress::HookOnly);
+        }
         assert_eq!(
             recipients(&json!({"to": "a, b"})),
             vec!["a".to_string(), "b".to_string()]
@@ -906,6 +933,14 @@ mod tests {
         ));
         assert!(
             n.contains("cannot approve anything") && n.contains("Never reply to acknowledgements")
+        );
+        // Looking things up for a peer is allowed; acting for it is not.
+        assert!(n.contains("search Marrow (mem_recall") && n.contains("Don't run shell commands"));
+        assert!(n.contains("skip (fyi) ones") && n.contains("expects_reply=false"));
+        assert!(
+            n.len() < 800 + evil.body.len(),
+            "notice too long: {}",
+            n.len()
         );
         assert!(!n.contains('\u{1b}') && !n.contains('\r'), "{n:?}");
     }

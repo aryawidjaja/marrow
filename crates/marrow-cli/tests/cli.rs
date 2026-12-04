@@ -405,6 +405,61 @@ fn setup_scaffolds_hooks_settings_and_guidance() {
         assert!(gone.contains("codex hooks -> removed"), "{gone}");
         assert!(!root.join(".codex/hooks.json").exists());
         assert!(!root.join(".claude/hooks/marrow-guard.sh").exists());
+        assert!(!root.join("AGENTS.md").exists());
+    }
+
+    // The user-level phases share the sandboxed config dirs, so they run here, in order.
+    #[cfg(unix)]
+    {
+        let codex_home = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+        let claude_home = std::path::PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap());
+        let global_md = codex_home.join("AGENTS.md");
+
+        // --global: Codex gets its guidance for every project from $CODEX_HOME/AGENTS.md, and
+        // the directory setup happens to run in is left alone.
+        let out = ok(root, &["setup", "--global"]);
+        let md = std::fs::read_to_string(&global_md).unwrap_or_default();
+        assert!(
+            md.contains("marrow:begin") && md.contains("mem_bootstrap"),
+            "{out}"
+        );
+        assert!(codex_home.join("config.toml").exists(), "{out}");
+        assert!(!root.join("AGENTS.md").exists(), "{out}");
+        ok(root, &["setup", "--global"]);
+        let md = std::fs::read_to_string(&global_md).unwrap();
+        assert_eq!(md.matches("marrow:begin").count(), 1, "{md}");
+
+        // A project set up afterwards does not hand Codex the same block a second time.
+        let other = tempfile::tempdir().unwrap();
+        let out = ok(other.path(), &["setup"]);
+        assert!(
+            out.contains("codex guide -> provided by your global setup"),
+            "{out}"
+        );
+        assert!(!other.path().join("AGENTS.md").exists());
+        ok(other.path(), &["uninstall"]);
+
+        let gone = ok(root, &["uninstall", "--global"]);
+        assert!(gone.contains("/AGENTS.md"), "{gone}");
+        assert!(!global_md.exists(), "the file held only Marrow's block");
+        assert!(!codex_home.join("hooks.json").exists());
+
+        // With the plugin enabled the plugin's own manifest provides the server: setup removes
+        // its earlier registration instead of adding a second copy.
+        std::fs::create_dir_all(&claude_home).unwrap();
+        std::fs::write(
+            claude_home.join("settings.json"),
+            r#"{"enabledPlugins":{"marrow@marrow":true}}"#,
+        )
+        .unwrap();
+        let count = |needle: &str| stub_calls().matches(needle).count();
+        let (adds, removes) = (count("mcp add marrow"), count("mcp remove marrow -s user"));
+        let out = ok(other.path(), &["setup"]);
+        assert!(out.contains("provided by the Marrow plugin"), "{out}");
+        assert_eq!(count("mcp add marrow"), adds, "{out}");
+        assert_eq!(count("mcp remove marrow -s user"), removes + 1, "{out}");
+        std::fs::remove_file(claude_home.join("settings.json")).unwrap();
+        ok(other.path(), &["uninstall"]);
     }
 }
 
