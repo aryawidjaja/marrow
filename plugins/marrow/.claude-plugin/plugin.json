@@ -9,5 +9,11 @@
   "homepage": "https://www.marrow.works",
   "repository": "https://github.com/aryawidjaja/marrow",
   "license": "AGPL-3.0-only",
-  "keywords": ["memory", "multi-agent", "coordination", "context", "mcp"]
+  "keywords": ["memory", "multi-agent", "coordination", "context", "mcp"],
+  "mcpServers": {
+    "marrow": {
+      "command": "marrow-mcp",
+      "args": ["--root", "."]
+    }
+  }
 }

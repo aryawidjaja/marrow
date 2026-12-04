@@ -32,9 +32,8 @@ marrow setup
 marrow status
 ```
 
-In Claude Code you can install the plugin instead of running `marrow setup`. It still needs the
-binaries from step 1, and it does not register the MCP server, so also run
-`claude mcp add marrow -s user -- marrow-mcp --root .` once:
+In Claude Code you can install the plugin instead of running `marrow setup`. It brings the hooks
+and the `mem_*` tools, and it still needs the binaries from step 1 on your `PATH`:
 
 ```
 /plugin marketplace add aryawidjaja/marrow

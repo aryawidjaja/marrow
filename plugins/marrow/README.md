@@ -24,13 +24,17 @@ automatic coordination stays off.
 
 | Component | Effect |
 |---|---|
-| MCP server | The `mem_*` tools: recall, write, supersede, areas, rooms |
+| MCP server | The `mem_*` tools: recall, write, supersede, areas, rooms. Declared in `plugin.json`; it runs `marrow-mcp` from your `PATH` |
 | `SessionStart` hook | Warm-starts the session with relevant memory and what other sessions are doing |
 | `PreToolUse` hook | Blocks an edit to a file another live session has claimed |
 | `PostToolUse` hook | Records the edit so other sessions see it, and renews this session's claim |
 | `Stop` hook | Releases claims and saves anything durable from the session |
 | `/marrow:marrow-save` | Save this session's decisions on demand |
 | `/marrow:marrow-enrich on\|off\|status` | Switch LLM-assisted storing (runs `marrow enrich`) |
+
+Do not also register the server by hand (`claude mcp add marrow …`). If you ran `marrow setup`
+before installing the plugin, run it once more: it removes its own hooks and MCP registration so
+each loads once, from the plugin.
 
 ## Turning it off
 
