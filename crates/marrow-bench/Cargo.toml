@@ -1,6 +1,6 @@
 [package]
 name = "marrow-bench"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "MarrowBench: retrieval + currency benchmark for the Marrow memory engine, with mandatory baselines."
 license = "AGPL-3.0-only"

@@ -1665,7 +1665,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "marrow-bench"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "marrow-memdocs",
  "marrow-store",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "marrow-cli"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "clap",
  "marrow-daemon",
@@ -1690,7 +1690,7 @@ dependencies = [
 
 [[package]]
 name = "marrow-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "sha2 0.11.3",
  "tempfile",
@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "marrow-daemon"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "hex",
  "libc",
@@ -1723,7 +1723,7 @@ dependencies = [
 
 [[package]]
 name = "marrow-episodic"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "fs2",
  "hex",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "marrow-mcp"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "libc",
  "marrow-core",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "marrow-memdocs"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "serde",
  "serde_yaml",
@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "marrow-server"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "getrandom 0.3.4",
  "hex",
@@ -1775,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "marrow-store"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "ed25519-dalek",
  "fastembed",
@@ -1799,7 +1799,7 @@ dependencies = [
 
 [[package]]
 name = "marrow-web"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "getrandom 0.2.17",
  "marrow-daemon",

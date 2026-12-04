@@ -1,6 +1,6 @@
 [package]
 name = "marrow-daemon"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "marrowd: the local Marrow daemon — session registry, cross-vendor agent messaging with native wake, loop guard."
 license = "AGPL-3.0-only"
