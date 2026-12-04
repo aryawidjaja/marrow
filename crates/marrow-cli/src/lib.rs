@@ -1333,8 +1333,11 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             };
             let ext = (session != "cli").then(|| session.clone());
             let project = messaging::project_key(&cli.root);
-            let mut text = messaging::turn_notice(&project, messaging::vendor_from(&vendor), ext)
-                .unwrap_or_default();
+            let vendor = messaging::vendor_from(&vendor);
+            if let (true, Some(id)) = (stdin, &ext) {
+                messaging::revive(&project, vendor, id);
+            }
+            let mut text = messaging::turn_notice(&project, vendor, ext).unwrap_or_default();
             if let Ok(store) = Store::open(&cli.root) {
                 text.push_str(&watch_report(&store, &session)?);
             }

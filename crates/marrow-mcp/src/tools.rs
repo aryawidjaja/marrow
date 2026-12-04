@@ -30,10 +30,11 @@ pub(crate) static CALLER: RwLock<Option<String>> = RwLock::new(None);
 /// `sessionId` and `threadId` there on every call (codex-rs/core/src/mcp_tool_call.rs,
 /// `with_mcp_tool_call_ids_meta`; present in 0.172.0 and 0.174.0). `sessionId` is preferred: it
 /// is the value Codex hooks get as `session_id`, and for a sub-agent it names the conversation
-/// the user is in rather than the sub-agent's own thread. Calls are served one at a time, so the
-/// last one recorded is the one in flight; a call without `_meta` clears it.
+/// the user is in rather than the sub-agent's own thread. opencode names its session as
+/// `ai.opencode/sessionID`. Calls are served one at a time, so the last one recorded is the one
+/// in flight; a call without `_meta` clears it.
 pub fn remember_caller(meta: Option<&Value>) {
-    let id = ["sessionId", "threadId"]
+    let id = ["sessionId", "threadId", "ai.opencode/sessionID"]
         .iter()
         .find_map(|k| meta?.get(k)?.as_str())
         .filter(|id| !id.is_empty());
