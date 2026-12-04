@@ -1811,6 +1811,15 @@ mod tests {
         };
         assert!(!live.contains(&a.session) && live.contains(&b.session));
 
+        // The thread is reopened: it is the session it was, and the message that could not be
+        // pushed is still waiting for it, unread.
+        open.lock().unwrap().push("thread-a".into());
+        let back = codex("thread-a");
+        assert_eq!((&back.session, &back.label), (&a.session, &a.label));
+        let unread = t.d.inbox(&a.session, None, None).unwrap();
+        let waiting = unread.iter().find(|m| m.body == "and the migration?");
+        assert_eq!(waiting.unwrap().delivery, Some(DeliveryState::Recorded));
+
         // A thread this app-server does not host (an IDE's own) gets no push address at all.
         assert_eq!(codex("thread-elsewhere").wake, WakeAddress::HookOnly);
     }

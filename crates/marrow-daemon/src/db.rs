@@ -86,6 +86,15 @@ CREATE TABLE IF NOT EXISTS cursors (
     until INTEGER NOT NULL
 );
 
+-- Ended sessions whose conversation can come back under the same vendor id (see registry::remove).
+CREATE TABLE IF NOT EXISTS retired (
+    vendor TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    session TEXT NOT NULL,
+    label TEXT NOT NULL,
+    PRIMARY KEY (vendor, external_id)
+);
+
 -- Cross-machine relay (shared projects): message uids, stream cursors, pinned sender keys.
 CREATE TABLE IF NOT EXISTS relay_msgs (
     uid TEXT PRIMARY KEY,
@@ -175,6 +184,16 @@ pub fn retain(conn: &mut Connection, now: i64) -> rusqlite::Result<usize> {
     )?;
     tx.execute(
         "DELETE FROM room_members WHERE room NOT IN (SELECT room FROM rooms)",
+        [],
+    )?;
+    // A retired session is kept for its rooms; once they are gone, so is the reason.
+    tx.execute(
+        "DELETE FROM retired WHERE session NOT IN (SELECT session FROM room_members)",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM cursors WHERE session NOT IN (SELECT session FROM sessions)
+            AND session NOT IN (SELECT session FROM retired)",
         [],
     )?;
     tx.commit()?;

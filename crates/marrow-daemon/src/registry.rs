@@ -98,9 +98,26 @@ pub fn get(conn: &Connection, session: &str) -> rusqlite::Result<Option<SessionI
     one(conn, "session = ?1", params![session])
 }
 
-/// Forget a session everywhere except message history.
+/// End a session. One whose vendor gave it an id can come back as the same conversation (a Codex
+/// thread reopened, `claude --resume`): it is retired instead of forgotten. [`register`] gives it
+/// the same session id back, so it is still in its rooms and its unread mail is still its own.
+/// While it is away its room memberships count as closed, so it holds no room open. Any other
+/// session is forgotten everywhere except message history.
 pub fn remove(conn: &Connection, session: &str) -> rusqlite::Result<()> {
+    let retired = conn.execute(
+        "INSERT OR REPLACE INTO retired (vendor, external_id, session, label)
+         SELECT vendor, external_id, session, label FROM sessions
+         WHERE session = ?1 AND external_id IS NOT NULL AND session NOT LIKE 's\\_rm\\_%' ESCAPE '\\'",
+        params![session],
+    )?;
     conn.execute("DELETE FROM sessions WHERE session = ?1", params![session])?;
+    if retired > 0 {
+        conn.execute(
+            "UPDATE room_members SET closed = 1 WHERE session = ?1",
+            params![session],
+        )?;
+        return Ok(());
+    }
     conn.execute(
         "DELETE FROM room_members WHERE session = ?1",
         params![session],
@@ -318,6 +335,17 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
             existing = one(&tx, by_pid, params![vendor, pid])?;
         }
     }
+    // A conversation that ended and is back: the (session, label) it was retired with.
+    let back: Option<(String, String)> = match (&existing, &a.external_id) {
+        (None, Some(e)) => tx
+            .query_row(
+                "SELECT session, label FROM retired WHERE vendor = ?1 AND external_id = ?2",
+                params![vendor, e],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        _ => None,
+    };
     // A project change is a new identity in that project's namespace; keep the id, re-label.
     let taken: Vec<String> = presence(&tx, &a.project, now)?
         .into_iter()
@@ -339,13 +367,26 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         .filter(|e| e.project == a.project && asked.is_none())
         .map(|e| e.label.clone())
         .filter(|l| !taken.iter().any(|t| t.eq_ignore_ascii_case(l)));
-    let label = keep
-        .unwrap_or_else(|| pick_label(&taken, asked.unwrap_or_else(|| compose(prefix, "", &slug))));
+    let (back_session, back_label) = back.unzip();
+    // Its old label names its old project; elsewhere it is labelled afresh.
+    let back_label = back_label.filter(|l: &String| l.ends_with(&slug));
+    let label = keep.unwrap_or_else(|| {
+        let fresh = || back_label.unwrap_or_else(|| compose(prefix, "", &slug));
+        pick_label(&taken, asked.unwrap_or_else(fresh))
+    });
     let wake = serde_json::to_string(&a.wake).unwrap_or_else(|_| "{\"kind\":\"hook-only\"}".into());
-    let (session, registered_at) = match &existing {
-        Some(e) => (e.session.clone(), e.registered_at),
-        None => (format!("s_{}", ulid::Ulid::new()), now),
+    let (session, registered_at) = match (&existing, &back_session) {
+        (Some(e), _) => (e.session.clone(), e.registered_at),
+        (None, Some(s)) => (s.clone(), now),
+        (None, None) => (format!("s_{}", ulid::Ulid::new()), now),
     };
+    if back_session.is_some() {
+        tx.execute("DELETE FROM retired WHERE session = ?1", params![session])?;
+        tx.execute(
+            "UPDATE room_members SET closed = 0 WHERE session = ?1",
+            params![session],
+        )?;
+    }
     tx.execute(
         "INSERT INTO sessions (session, vendor, label, project, agent_pid, external_id, wake, wake_path, registered_at, last_seen)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -541,6 +582,70 @@ mod tests {
         assert_eq!(who(&c, None).unwrap().session, anon.session);
         let again = register(&mut c, args(Vendor::Codex, None, Some(app_server)), 6).unwrap();
         assert_eq!(again.session, anon.session);
+    }
+
+    /// A Codex thread reopened, or `claude --resume`: the vendor id is the same, so the session is.
+    #[test]
+    fn a_conversation_that_comes_back_is_the_same_session() {
+        let (_t, mut c) = db();
+        register(&mut c, args(Vendor::Codex, Some("other"), None), 1).unwrap();
+        let a = register(&mut c, args(Vendor::Codex, Some("A"), None), 1).unwrap();
+        assert_eq!(a.label, "codex-p-2");
+        c.execute_batch(&format!(
+            "INSERT INTO room_members (room, session, label) VALUES ('r_1', '{0}', 'codex-p-2');
+             INSERT INTO cursors (session, until) VALUES ('{0}', 7);",
+            a.session
+        ))
+        .unwrap();
+        let member = |c: &Connection| -> Option<i64> {
+            c.query_row(
+                "SELECT closed FROM room_members WHERE room = 'r_1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+
+        // Gone: not addressable, and it holds no room open.
+        remove(&c, &a.session).unwrap();
+        assert!(get(&c, &a.session).unwrap().is_none());
+        assert_eq!(presence(&c, "/p", 2).unwrap().len(), 1);
+        assert_eq!(member(&c), Some(1));
+
+        // Back: the same id and label, still in its room, its read cursor intact.
+        let back = register(&mut c, args(Vendor::Codex, Some("A"), None), 3).unwrap();
+        assert_eq!((&back.session, &*back.label), (&a.session, "codex-p-2"));
+        assert_eq!(member(&c), Some(0));
+        let until: i64 = c
+            .query_row(
+                "SELECT until FROM cursors WHERE session = ?1",
+                params![a.session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(until, 7);
+        let left: i64 = c
+            .query_row("SELECT COUNT(*) FROM retired", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+
+        // A session its vendor gave no id cannot be recognised again: it is forgotten.
+        let anon = register(&mut c, args(Vendor::Other, None, None), 4).unwrap();
+        c.execute(
+            "INSERT INTO room_members (room, session, label) VALUES ('r_2', ?1, 'x')",
+            params![anon.session],
+        )
+        .unwrap();
+        remove(&c, &anon.session).unwrap();
+        let rows: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM room_members WHERE room = 'r_2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     /// The app-server pid never dies, so it cannot keep a Codex session alive on its own.
