@@ -11,6 +11,10 @@
 //! 6. Echo (same sender+room+normalised body within the window) → no wake;
 //!    per (sender → recipient) rate limit → Recorded.
 //! 7. Never wake the sender, never wake a dead session.
+//!
+//! One exception to rule 1: an FYI that answers an open question wakes the agent who asked
+//! ([`answer_wakes`]), so an asker never sits idle on a reply it is waiting for. It fires once per
+//! responder per question, and acknowledgements never count as answers, so it cannot loop.
 
 use crate::protocol::{MsgKind, Priority};
 use sha2::{Digest, Sha256};
@@ -296,7 +300,7 @@ pub enum RoomVerdict {
 /// reopens and un-pauses a room, so the server resets the room state BEFORE calling this.
 pub fn decide_message(m: &MsgFacts, room: &RoomState, lim: &Limits) -> RoomVerdict {
     if !m.expects_reply {
-        return RoomVerdict::Suppress("no reply expected");
+        return RoomVerdict::Suppress(NO_REPLY);
     }
     if m.kind != MsgKind::Normal {
         return RoomVerdict::Suppress("acknowledgement");
@@ -322,6 +326,23 @@ pub fn decide_message(m: &MsgFacts, room: &RoomState, lim: &Limits) -> RoomVerdi
         return RoomVerdict::Record("later");
     }
     RoomVerdict::Wake
+}
+
+/// The reason [`decide_message`] gives for rule 1, the only suppression an answer overrides.
+pub const NO_REPLY: &str = "no reply expected";
+
+/// The exception to rule 1: a content FYI still wakes a recipient that is `waiting` on this
+/// sender, i.e. its latest message in the room asked for a reply and the sender has not posted
+/// there since. Acknowledgements, echoes, paused and closed rooms and `later` messages stay
+/// quiet; the per-recipient checks still apply.
+pub fn answer_wakes(verdict: RoomVerdict, m: &MsgFacts, room: &RoomState, waiting: bool) -> bool {
+    verdict == RoomVerdict::Suppress(NO_REPLY)
+        && m.kind == MsgKind::Normal
+        && waiting
+        && !m.echo
+        && !room.paused
+        && !room.closed
+        && m.priority == Priority::Now
 }
 
 /// Per-recipient verdict for a message that passed [`decide_message`].
@@ -425,6 +446,43 @@ mod tests {
     fn echo_hash_ignores_case_and_punctuation() {
         assert_eq!(body_hash("Done, pushed!"), body_hash("  done   pushed "));
         assert_ne!(body_hash("done pushed"), body_hash("done pulled"));
+    }
+
+    #[test]
+    fn answers_override_only_rule_1() {
+        let m = facts(MsgKind::Normal);
+        let open = RoomState::default();
+        let fyi = RoomVerdict::Suppress(NO_REPLY);
+        assert!(answer_wakes(fyi, &m, &open, true));
+        let ack = facts(MsgKind::Ack);
+        assert!(
+            !answer_wakes(fyi, &ack, &open, true),
+            "an ack is not an answer"
+        );
+        assert!(!answer_wakes(
+            RoomVerdict::Suppress("acknowledgement"),
+            &m,
+            &open,
+            true
+        ));
+        assert!(!answer_wakes(fyi, &m, &open, false), "nobody waiting");
+        assert!(!answer_wakes(
+            RoomVerdict::Suppress("duplicate"),
+            &m,
+            &open,
+            true
+        ));
+        let paused = RoomState {
+            paused: true,
+            ..Default::default()
+        };
+        assert!(!answer_wakes(fyi, &m, &paused, true));
+        let mut echo = m;
+        echo.echo = true;
+        assert!(!answer_wakes(fyi, &echo, &open, true));
+        let mut later = m;
+        later.priority = Priority::Later;
+        assert!(!answer_wakes(fyi, &later, &open, true));
     }
 
     #[test]
