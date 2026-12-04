@@ -311,7 +311,7 @@ pub enum Cmd {
         room: Option<String>,
         #[arg(long)]
         topic: Option<String>,
-        /// No reply expected: recorded, wakes nobody.
+        /// No reply expected: wakes only an agent whose question it answers.
         #[arg(long)]
         fyi: bool,
         /// Deliver at each recipient's next turn instead of waking it now.

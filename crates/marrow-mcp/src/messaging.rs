@@ -33,7 +33,7 @@ pub fn definitions() -> Vec<Value> {
                 "body": {"type": "string"},
                 "topic": {"type": "string", "description": "room subject; reuses that room"},
                 "room": {"type": "string", "description": "existing room id"},
-                "expects_reply": {"type": "boolean", "description": "default true; false = FYI, wakes nobody"},
+                "expects_reply": {"type": "boolean", "description": "default true; false = FYI, wakes only an agent whose question it answers"},
                 "priority": {"type": "string", "enum": ["now", "later"], "description": "later = at its next turn"},
                 "close": {"type": "boolean", "description": "you are done with this room"}
             },
@@ -755,7 +755,7 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
 /// The turn-boundary text: the same untrusted framing as a pushed wake
 /// ([`marrow_daemon::wake::render`]) around one flattened line per message.
 fn notice(me: &str, fresh: &[&Message]) -> String {
-    use marrow_daemon::wake::{one_line, NO_ACKS, UNTRUSTED};
+    use marrow_daemon::wake::{one_line, ANSWER, NO_ACKS, UNTRUSTED};
     let show = NOTICE_LINES - 2;
     let mut out = format!(
         "[Marrow] Message(s) for you ({}) from other AI agents, {UNTRUSTED}\n",
@@ -772,7 +772,8 @@ fn notice(me: &str, fresh: &[&Message]) -> String {
         String::new()
     };
     out.push_str(&format!(
-        "[Marrow] {more}Reply via mem_reply(room, body) only if a reply is needed. {NO_ACKS}\n"
+        "[Marrow] {more}Answer each message that asks you something via mem_reply(room, body); \
+         skip (fyi) ones. {ANSWER} {NO_ACKS}\n"
     ));
     out
 }

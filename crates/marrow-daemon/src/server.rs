@@ -322,6 +322,41 @@ impl Daemon {
     /// terminal. Residual risk, accepted: the socket is 0600 and same-uid, so any process of this
     /// user can claim it; a same-uid process with a real TTY is the user.
     pub fn send(&self, r: SendRequest) -> Res<(SendReceipt, Vec<WakeJob>)> {
+        /// Whether `asker` is waiting on `responder` in `room`: its latest message there asked for
+        /// a reply, and `responder` has posted nothing there since, apart from `msg` itself.
+        fn awaits_answer(
+            tx: &Transaction,
+            room: &str,
+            asker: &str,
+            responder: &str,
+            msg: i64,
+        ) -> Res<bool> {
+            let last: Option<(i64, bool, String)> = tx
+                .query_row(
+                    "SELECT id, expects_reply, kind FROM messages
+                     WHERE room = ?1 AND from_session = ?2 ORDER BY id DESC LIMIT 1",
+                    params![room, asker],
+                    |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some((asked, true, kind)) = last else {
+                return Ok(false);
+            };
+            if kind != enum_str(MsgKind::Normal) {
+                return Ok(false);
+            }
+            let answered: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages
+                     WHERE room = ?1 AND from_session = ?2 AND id > ?3 AND id <> ?4)",
+                    params![room, responder, asked, msg],
+                    |x| x.get(0),
+                )
+                .map_err(db_err)?;
+            Ok(!answered)
+        }
+
         let t = now();
         if r.body.trim().is_empty() {
             return Err("empty body".into());
@@ -598,7 +633,8 @@ impl Daemon {
             from_vendor,
             body: preview(&r.body, ENVELOPE_BODY_BYTES),
             priority: r.priority,
-            expects_reply: r.expects_reply,
+            // An acknowledgement asks nothing, whatever the flag says.
+            expects_reply: r.expects_reply && kind == MsgKind::Normal,
         };
 
         let mut deliveries = Vec::new();
@@ -606,8 +642,16 @@ impl Daemon {
         let mut woke_any = false;
         for s in recips {
             let is_self = s.session == r.from;
+            let answer = !is_self
+                && matches!(verdict, RoomVerdict::Suppress(_))
+                && guard::answer_wakes(
+                    verdict,
+                    &facts,
+                    &state,
+                    awaits_answer(&tx, &room, &s.session, &r.from, msg_id)?,
+                );
             let (state_, note, wake) = match verdict {
-                RoomVerdict::Wake => {
+                _ if answer || verdict == RoomVerdict::Wake => {
                     let alive = registry::is_alive(&s, t);
                     let recent: u32 = tx
                         .query_row(
@@ -622,6 +666,7 @@ impl Daemon {
                         RecipientVerdict::Suppress(n) => (DeliveryState::Suppressed, n, false),
                     }
                 }
+                RoomVerdict::Wake => unreachable!("handled above"),
                 RoomVerdict::Record(n) => (DeliveryState::Recorded, n, false),
                 RoomVerdict::Suppress(n) => (DeliveryState::Suppressed, n, false),
                 RoomVerdict::Pause => (
@@ -1277,6 +1322,45 @@ mod tests {
         assert_eq!(hist.last().unwrap().kind, MsgKind::Ack);
     }
 
+    /// An FYI that answers a question wakes the asker (once per responder per question), like a
+    /// direct message; an FYI nobody asked for still wakes nobody.
+    #[test]
+    fn an_answer_wakes_the_asker_once() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
+        let fyi = |from: &str, to: &str, body: &str| {
+            let mut m = msg(from, &[to], body);
+            m.expects_reply = false;
+            m
+        };
+        // Nothing asked yet: an FYI stays quiet.
+        let (_, jobs) =
+            t.d.send(fyi(&b.session, &a.session, "Heads up: CI is slow today"))
+                .unwrap();
+        assert!(jobs.is_empty());
+
+        let (q, jobs) =
+            t.d.send(msg(&a.session, &[&b.session], "Which model are you"))
+                .unwrap();
+        assert_eq!(woken(&jobs), vec![b.session.clone()]);
+        let mut answer = fyi(&b.session, &a.session, "Codex, based on GPT-6");
+        answer.in_reply_to = Some(q.msg_id);
+        let (r, jobs) = t.d.send(answer).unwrap();
+        assert_eq!(r.room, q.room);
+        assert_eq!(woken(&jobs), vec![a.session.clone()], "the asker wakes");
+        assert!(
+            !jobs[0].env.expects_reply,
+            "and is told no reply is expected"
+        );
+
+        // A second FYI from the same responder to the same question does not wake again.
+        let (_, jobs) =
+            t.d.send(fyi(&b.session, &a.session, "Also: mem_recall works"))
+                .unwrap();
+        assert!(jobs.is_empty());
+    }
+
     /// Two agents that always reply with fresh content in one reply chain: depth/budget end it.
     #[test]
     fn two_agent_content_ping_pong_terminates() {
@@ -1473,10 +1557,23 @@ mod tests {
         assert!(jobs.is_empty());
         assert_eq!(r.deliveries[0].state, DeliveryState::Recorded);
         assert_eq!(r.deliveries[0].note.as_deref(), Some("rate limited"));
-        // FYI never wakes; Later records.
-        let mut fyi = msg(&b.session, &[&a.session], "FYI the build is green now");
-        fyi.expects_reply = false;
-        assert!(t.d.send(fyi).unwrap().1.is_empty());
+        // An FYI wakes a only as the first answer to a's open question; the next one is quiet.
+        // Later records.
+        let fyi = |body: &str| {
+            let mut m = msg(&b.session, &[&a.session], body);
+            m.expects_reply = false;
+            m
+        };
+        assert_eq!(
+            t.d.send(fyi("FYI the build is green now")).unwrap().1.len(),
+            1
+        );
+        assert!(t
+            .d
+            .send(fyi("FYI the docs build too"))
+            .unwrap()
+            .1
+            .is_empty());
         let mut later = msg(
             &b.session,
             &[&a.session],
