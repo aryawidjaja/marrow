@@ -19,7 +19,7 @@
       "note": "Its committed answers, re-judged with the same judge as every other row. Published as 92.1% on 29 Sep 2026."
     },
     {
-      "system": "Marrow, cheap-LLM mode",
+      "system": "Marrow, extraction on",
       "own": true,
       "score": 0.906,
       "memory_bound": 0.838,
@@ -29,7 +29,7 @@
       "note": "Same engine plus an opt-in extraction pass that stores typed, cited facts."
     },
     {
-      "system": "Marrow, no-LLM mode",
+      "system": "Marrow, extraction off",
       "own": true,
       "score": 0.895,
       "memory_bound": 0.820,
@@ -55,14 +55,14 @@
     "_order": ["information_extraction", "knowledge_update", "contradiction_resolution", "multi_session_reasoning", "summarization", "temporal_reasoning", "abstention", "event_ordering", "instruction_following", "preference_following"],
     "memory_bound": ["contradiction_resolution", "information_extraction", "knowledge_update", "multi_session_reasoning", "summarization"],
     "past.dev": {"abstention": 0.975, "contradiction_resolution": 0.747, "event_ordering": 1.0, "information_extraction": 0.944, "instruction_following": 0.963, "knowledge_update": 0.894, "multi_session_reasoning": 0.679, "preference_following": 0.988, "summarization": 0.994, "temporal_reasoning": 0.956},
-    "Marrow, cheap-LLM mode": {"abstention": 0.975, "contradiction_resolution": 0.747, "event_ordering": 0.998, "information_extraction": 0.873, "instruction_following": 0.938, "knowledge_update": 0.9, "multi_session_reasoning": 0.677, "preference_following": 0.994, "summarization": 0.992, "temporal_reasoning": 0.969},
-    "Marrow, no-LLM mode": {"abstention": 0.925, "contradiction_resolution": 0.716, "event_ordering": 1.0, "information_extraction": 0.872, "instruction_following": 0.988, "knowledge_update": 0.819, "multi_session_reasoning": 0.705, "preference_following": 0.994, "summarization": 0.99, "temporal_reasoning": 0.944},
+    "Marrow, extraction on": {"abstention": 0.975, "contradiction_resolution": 0.747, "event_ordering": 0.998, "information_extraction": 0.873, "instruction_following": 0.938, "knowledge_update": 0.9, "multi_session_reasoning": 0.677, "preference_following": 0.994, "summarization": 0.992, "temporal_reasoning": 0.969},
+    "Marrow, extraction off": {"abstention": 0.925, "contradiction_resolution": 0.716, "event_ordering": 1.0, "information_extraction": 0.872, "instruction_following": 0.988, "knowledge_update": 0.819, "multi_session_reasoning": 0.705, "preference_following": 0.994, "summarization": 0.99, "temporal_reasoning": 0.944},
     "No memory": {"abstention": 1.0, "contradiction_resolution": 0.016, "event_ordering": 1.0, "information_extraction": 0.0, "instruction_following": 0.781, "knowledge_update": 0.0, "multi_session_reasoning": 0.062, "preference_following": 1.0, "summarization": 0.263, "temporal_reasoning": 0.984}
   },
 
   "paired": [
-    {"a": "past.dev", "b": "Marrow, cheap-LLM mode", "delta": -0.0076, "ci95": [-0.0156, 0.0000], "wins": 20, "ties": 352, "losses": 28},
-    {"a": "past.dev", "b": "Marrow, no-LLM mode", "delta": -0.0186, "ci95": [-0.0300, -0.0070]}
+    {"a": "past.dev", "b": "Marrow, extraction on", "delta": -0.0076, "ci95": [-0.0156, 0.0000], "wins": 20, "ties": 352, "losses": 28},
+    {"a": "past.dev", "b": "Marrow, extraction off", "delta": -0.0186, "ci95": [-0.0300, -0.0070]}
   ],
 
   "self_reported": {
@@ -81,6 +81,7 @@
     "Marrow's settings were chosen by looking at results on these same 400 questions: conversations 1-5 for tuning, and all 20 while diagnosing losses. Read Marrow's numbers as best case on this split.",
     "Each system was run once. Re-judging identical answers moves a 100-question score by about one point.",
     "The harness's answer prompt includes hints from the gold annotations, so six categories score near 100% with no memory at all. Memory-bound is the mean of the five categories that need retrieval.",
-    "The no-memory row covers 160 of the 400 questions."
+    "The no-memory row covers 160 of the 400 questions.",
+    "Both Marrow rows used the semantic build, which adds on-device embeddings. The Linux install script and the plain Homebrew formula search by keyword only and were not measured."
   ]
 }

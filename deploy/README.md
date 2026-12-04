@@ -104,11 +104,27 @@ host. The local dashboard does not proxy the remote store.
 | GET | `/health` | | liveness (open, no token) |
 | POST | `/v1/rpc` | `{"tool","args","project"}` | run a Marrow tool against a project store |
 
-`Authorization: Bearer <MARROW_TOKEN>` is required on every request but `/health`.
+`Authorization: Bearer <token>` is required on every request but `/health`: the admin `MARROW_TOKEN`,
+or a per-user token.
+
+## Per-user tokens
+
+`MARROW_TOKEN` is the admin token and reaches every space. To give each teammate their own token,
+limited to the spaces you name, run this on the backbone host against its data directory:
+
+```sh
+marrow-server token add alice --spaces team-app --data-dir <data-dir>
+marrow-server token list --data-dir <data-dir>
+marrow-server token revoke alice --data-dir <data-dir>
+```
+
+`token add` prints the token once; only its SHA-256 hash is kept, in `<data-dir>/tokens.toml`, and a
+revocation takes effect on the next request.
 
 ## Scope and status
 
-This is a beta backbone: auth is a single shared bearer token and isolation is per-project directory.
+This is a beta backbone: auth is an admin token plus optional per-user tokens, and isolation is
+per-project directory.
 It's the foundation for the hosted/team edition (per-tenant API keys, quotas, backups), which is
 roadmap. Run it on infrastructure you control, always over HTTPS for anything off your own machine,
 and back up the mounted data volume. The local dashboard does not yet proxy the remote store; use it

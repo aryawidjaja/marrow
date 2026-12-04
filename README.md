@@ -33,7 +33,8 @@ marrow status
 ```
 
 In Claude Code you can install the plugin instead of running `marrow setup`. It still needs the
-binaries from step 1:
+binaries from step 1, and it does not register the MCP server, so also run
+`claude mcp add marrow -s user -- marrow-mcp --root .` once:
 
 ```
 /plugin marketplace add aryawidjaja/marrow
@@ -88,8 +89,8 @@ that include them, on-device embeddings, so writes cost no tokens and nothing le
 (any OpenAI-compatible endpoint; the default is Claude Haiku 5.5 through OpenRouter) pulls cited,
 typed facts out of the text. At search time, a fact whose value changed over time is labelled with
 when it was replaced. `marrow enrich off` switches it back, and `marrow enrich status` shows the
-current mode. In Claude Code the same switch is the `/marrow-enrich` command. Neither the extraction pass
-nor the command is in a release yet. [Benchmark](#benchmark) shows what each mode scores.
+current mode. In Claude Code the same switch is the `/marrow-enrich` command. [Benchmark](#benchmark)
+shows what each mode scores.
 
 ## Benchmark
 
@@ -98,35 +99,25 @@ nor the command is in a release yet. [Benchmark](#benchmark) shows what each mod
 
 We ran past.dev's [open harness](https://github.com/pastdotdev/benchmarks) unchanged, with gpt-5.6-luna as both the answer model and the judge. For past.dev we re-judged the answers it committed to that repository with the same judge.
 
-Marrow in cheap-LLM mode scored 90.6% against past.dev's 91.4%, 0.8 points behind (95% CI −1.6 to 0.0). Marrow in no-LLM mode, which makes no model calls to store, scored 89.5%, 1.9 points behind (95% CI −3.0 to −0.7).
+Marrow with extraction on scored 90.6% against past.dev's 91.4%, 0.8 points behind (95% CI −1.6 to 0.0). With extraction off, the default, which makes no model calls to store, it scored 89.5%, 1.9 points behind (95% CI −3.0 to −0.7).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-beam-dark.svg">
-  <img src="assets/bench-beam-light.svg" width="880" alt="Horizontal bar chart of BEAM-100K accuracy, highest first: past.dev (as published) 92.1% (self-reported); past.dev (re-judged) 91.4%; Marrow, cheap-LLM mode 90.6%; Marrow, no-LLM mode 89.5%; Mastra Observational Memory 83.3% (self-reported); Exabase M-1 76.9% (self-reported); Hindsight 73.4% (self-reported); Honcho 63.0% (self-reported); BEAM paper, best baseline 35.8% (self-reported). Reference line: no memory, 51.1%.">
+  <img src="assets/bench-beam-light.svg" width="880" alt="Horizontal bar chart of BEAM-100K accuracy, highest first: past.dev (as published) 92.1% (self-reported); past.dev (re-judged) 91.4%; Marrow, extraction on 90.6%; Marrow, extraction off 89.5%; Mastra Observational Memory 83.3% (self-reported); Exabase M-1 76.9% (self-reported); Hindsight 73.4% (self-reported); Honcho 63.0% (self-reported); BEAM paper, best baseline 35.8% (self-reported). Reference line: no memory, 51.1%.">
 </picture>
 
 <sub>Figure 1. Solid bars are the systems we ran on one harness. Hatched bars are each system's own published number, with different models and judges. The dashed line is the same prompt with nothing retrieved.</sub>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-beam-categories-dark.svg">
-  <img src="assets/bench-beam-categories-light.svg" width="880" alt="Grouped bar chart of the memory-bound BEAM categories. Information extraction: past.dev 94.4%, Marrow cheap-LLM 87.3%, Marrow no-LLM 87.2%; Knowledge update: past.dev 89.4%, Marrow cheap-LLM 90.0%, Marrow no-LLM 81.9%; Contradiction resolution: past.dev 74.7%, Marrow cheap-LLM 74.7%, Marrow no-LLM 71.6%; Multi-session reasoning: past.dev 67.9%, Marrow cheap-LLM 67.7%, Marrow no-LLM 70.5%; Summarization: past.dev 99.4%, Marrow cheap-LLM 99.2%, Marrow no-LLM 99.0%; Memory-bound mean: past.dev 85.1%, Marrow cheap-LLM 83.8%, Marrow no-LLM 82.0%.">
+  <img src="assets/bench-beam-categories-light.svg" width="880" alt="Grouped bar chart of the memory-bound BEAM categories. Information extraction: past.dev 94.4%, Marrow extraction on 87.3%, Marrow extraction off 87.2%; Knowledge update: past.dev 89.4%, Marrow extraction on 90.0%, Marrow extraction off 81.9%; Contradiction resolution: past.dev 74.7%, Marrow extraction on 74.7%, Marrow extraction off 71.6%; Multi-session reasoning: past.dev 67.9%, Marrow extraction on 67.7%, Marrow extraction off 70.5%; Summarization: past.dev 99.4%, Marrow extraction on 99.2%, Marrow extraction off 99.0%; Memory-bound mean: past.dev 85.1%, Marrow extraction on 83.8%, Marrow extraction off 82.0%.">
 </picture>
 
 <sub>Figure 2. The categories that need retrieval, and their mean, which is the memory-bound score (note 3).</sub>
 
-<sub>(1) Marrow's settings were chosen by looking at results on these same 400 questions: conversations 1-5 for tuning, and all 20 while diagnosing losses. Read Marrow's numbers as best case on this split. (2) Each system was run once. Re-judging identical answers moves a 100-question score by about one point. (3) The harness's answer prompt includes hints from the gold annotations, so six categories score near 100% with no memory at all. Memory-bound is the mean of the five categories that need retrieval. (4) The no-memory row covers 160 of the 400 questions. Protocol: 20 conversations, 400 questions in 10 categories. Answerer and judge: openai/gpt-5.6-luna. Evidence budget 8,000 tokens, at most 100 results, recall as of each question's time. One run per system. Paired comparisons use a conversation-clustered bootstrap with 10,000 resamples.</sub>
+<sub>(1) Marrow's settings were chosen by looking at results on these same 400 questions: conversations 1-5 for tuning, and all 20 while diagnosing losses. Read Marrow's numbers as best case on this split. (2) Each system was run once. Re-judging identical answers moves a 100-question score by about one point. (3) The harness's answer prompt includes hints from the gold annotations, so six categories score near 100% with no memory at all. Memory-bound is the mean of the five categories that need retrieval. (4) The no-memory row covers 160 of the 400 questions. (5) Both Marrow rows used the semantic build, which adds on-device embeddings. The Linux install script and the plain Homebrew formula search by keyword only and were not measured. Protocol: 20 conversations, 400 questions in 10 categories. Answerer and judge: openai/gpt-5.6-luna. Evidence budget 8,000 tokens, at most 100 results, recall as of each question's time. One run per system. Paired comparisons use a conversation-clustered bootstrap with 10,000 resamples.</sub>
 
-To reproduce, run the harness with these Marrow settings. The cheap-LLM mode (`--enrich-all`) and `--whole-turn-tokens` need Marrow 1.0.0 or later.
-
-```sh
-# Marrow no-LLM
-marrow import --chunk-tokens 120
-marrow search --json --weight 0.5
-
-# Marrow cheap-LLM
-marrow import --chunk-tokens 120 --enrich-all
-marrow search --json --weight 0.5 --group-turns --chronological --whole-turn-tokens 6000
-```
+Reproduce the runs: [bench/beam/README.md](bench/beam/README.md)
 
 <details>
 <summary>Every number as a table</summary>
@@ -136,20 +127,20 @@ Measured on one harness (2026-12-03):
 | System | Accuracy | Memory-bound | Stores with | Runs | Notes |
 |---|--:|--:|---|---|---|
 | past.dev | 91.4 | 85.1 | LLM extraction at ingest | Hosted | Its committed answers, re-judged with the same judge as every other row. Published as 92.1% on 29 Sep 2026. |
-| Marrow, cheap-LLM mode | 90.6 | 83.8 | Claude Haiku 5.5 extraction, about $0.05 per conversation | Your machine | Same engine plus an opt-in extraction pass that stores typed, cited facts. |
-| Marrow, no-LLM mode | 89.5 | 82.0 | No model calls (0 tokens) | Your machine | SQLite full-text search plus on-device embeddings. |
+| Marrow, extraction on | 90.6 | 83.8 | Claude Haiku 5.5 extraction, about $0.05 per conversation | Your machine | Same engine plus an opt-in extraction pass that stores typed, cited facts. |
+| Marrow, extraction off | 89.5 | 82.0 | No model calls (0 tokens) | Your machine | SQLite full-text search plus on-device embeddings. |
 | No memory (n=160) | 51.1 | 6.8 | None | n/a | The same answer prompt with nothing retrieved. Measured on 160 of the 400 questions (conversations 1-8). |
 
 Paired difference from past.dev, conversation-clustered bootstrap:
 
 | System | Difference, points | 95% CI |
 |---|--:|--:|
-| Marrow, cheap-LLM mode | −0.8 | −1.6 to 0.0 |
-| Marrow, no-LLM mode | −1.9 | −3.0 to −0.7 |
+| Marrow, extraction on | −0.8 | −1.6 to 0.0 |
+| Marrow, extraction off | −1.9 | −3.0 to −0.7 |
 
 By category (memory-bound categories marked *):
 
-| Category | past.dev | Marrow, cheap-LLM mode | Marrow, no-LLM mode | No memory |
+| Category | past.dev | Marrow, extraction on | Marrow, extraction off | No memory |
 |---|--:|--:|--:|--:|
 | Information extraction * | 94.4 | 87.3 | 87.2 | 0.0 |
 | Knowledge update * | 89.4 | 90.0 | 81.9 | 0.0 |
@@ -186,9 +177,10 @@ Self-reported. Each vendor's own published BEAM-100K number, with its own answer
 - Each project has a `.marrow/` directory. SQLite holds the memories, the FTS5 and vector indexes
   and the access grants. Every memory is also exported as a markdown file under `.marrow/memory/`,
   and `marrow doctor` rebuilds the index from those files.
-- In Claude Code and Codex, hooks brief the session when it starts. In Claude Code they also claim
-  a file before an edit, so two sessions do not edit it at once. If Marrow or `jq` is missing, the
-  hooks let the edit through.
+- In Claude Code, hooks brief the session when it starts and claim a file before an edit, so two
+  sessions do not edit it at once. If Marrow or `jq` is missing, the hooks let the edit through. In
+  Codex, two hooks register the session and deliver messages; its `AGENTS.md` block tells it to call
+  `mem_bootstrap` for the briefing.
 - `marrowd` starts on demand, keeps the message store and the list of live sessions, and exits
   when idle. It runs on macOS and Linux. On Windows, messages arrive at the next turn.
 - A project stays local until you run `marrow share`, which routes its memory tools to a
@@ -200,7 +192,7 @@ Self-reported. Each vendor's own published BEAM-100K number, with its own answer
 | Client | Memory tools | Session briefing | Woken by a message | Setup |
 |---|---|---|---|---|
 | Claude Code | yes | automatic | yes | `marrow setup` |
-| Codex | yes | automatic | yes | `marrow setup` |
+| Codex | yes | on request | yes | `marrow setup` |
 | Cursor, other MCP clients | yes | on request | on the next turn | one line of config |
 | Claude Desktop | yes | no | no | [`.mcpb` bundle](https://github.com/aryawidjaja/marrow/releases/latest) |
 
