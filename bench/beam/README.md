@@ -11,7 +11,7 @@ number, and the Marrow settings below, come from [`results.json`](results.json).
 - A semantic build (`brew install aryawidjaja/marrow/marrow-semantic`, the Windows installer, or
   `cargo install ... --features embed-fastembed`). Both modes use on-device embeddings next to full-text
   search; check with `marrow status`.
-- For the cheap-LLM mode, an API key for the extraction model, in `OPENROUTER_API_KEY` (or
+- For extraction on (`marrow enrich on`), an API key for the extraction model, in `OPENROUTER_API_KEY` (or
   `MARROW_LLM_API_KEY`).
 - The harness, with `openai/gpt-5.6-luna` as both the answer model and the judge.
 

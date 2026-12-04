@@ -179,7 +179,7 @@ def figure2_groups():
 def figure2(theme):
     c = THEMES[theme]
     X0, X1, BAR, GAP, PAD = 230, 790, 9, 4, 16
-    colours = [c["own2"] if "no-LLM" in r["system"] else c["own"] if own(r["system"]) else c["other"] for r in MEASURED]
+    colours = [c["own2"] if "extraction off" in r["system"] else c["own"] if own(r["system"]) else c["other"] for r in MEASURED]
     names = [short(r["system"]) for r in MEASURED]
     body = [
         f'<text x="0" y="18" font-size="14" font-weight="600" fill="{c["ink"]}">Memory-bound categories'
@@ -219,7 +219,7 @@ def figure2_alt():
 
 def readme_block():
     by = {r["system"]: r for r in MEASURED}
-    past, cheap, nollm = by["past.dev"], by["Marrow, cheap-LLM mode"], by["Marrow, no-LLM mode"]
+    past, cheap, nollm = by["past.dev"], by["Marrow, extraction on"], by["Marrow, extraction off"]
     vs = {p["b"]: p for p in DATA["paired"]}
 
     def behind(r):
@@ -239,8 +239,8 @@ def readme_block():
         f"We ran past.dev's [open harness]({DATA['harness_url']}) unchanged, with {JUDGE} as both the answer model and the"
         " judge. For past.dev we re-judged the answers it committed to that repository with the same judge.",
         "",
-        f"Marrow in cheap-LLM mode scored {pct(cheap['score'])}% against past.dev's {pct(past['score'])}%, {behind(cheap)}."
-        f" Marrow in no-LLM mode, which makes no model calls to store, scored {pct(nollm['score'])}%, {behind(nollm)}.",
+        f"Marrow with extraction on scored {pct(cheap['score'])}% against past.dev's {pct(past['score'])}%, {behind(cheap)}."
+        f" With extraction off, the default, which makes no model calls to store, it scored {pct(nollm['score'])}%, {behind(nollm)}.",
         "",
         *picture("bench-beam", figure1_alt()),
         "",

@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 511" width="880" height="511" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img" aria-label="Horizontal bar chart of BEAM-100K accuracy, highest first: past.dev (as published) 92.1% (self-reported); past.dev (re-judged) 91.4%; Marrow, cheap-LLM mode 90.6%; Marrow, no-LLM mode 89.5%; Mastra Observational Memory 83.3% (self-reported); Exabase M-1 76.9% (self-reported); Hindsight 73.4% (self-reported); Honcho 63.0% (self-reported); BEAM paper, best baseline 35.8% (self-reported). Reference line: no memory, 51.1%.">
-<title>Horizontal bar chart of BEAM-100K accuracy, highest first: past.dev (as published) 92.1% (self-reported); past.dev (re-judged) 91.4%; Marrow, cheap-LLM mode 90.6%; Marrow, no-LLM mode 89.5%; Mastra Observational Memory 83.3% (self-reported); Exabase M-1 76.9% (self-reported); Hindsight 73.4% (self-reported); Honcho 63.0% (self-reported); BEAM paper, best baseline 35.8% (self-reported). Reference line: no memory, 51.1%.</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 511" width="880" height="511" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img" aria-label="Horizontal bar chart of BEAM-100K accuracy, highest first: past.dev (as published) 92.1% (self-reported); past.dev (re-judged) 91.4%; Marrow, extraction on 90.6%; Marrow, extraction off 89.5%; Mastra Observational Memory 83.3% (self-reported); Exabase M-1 76.9% (self-reported); Hindsight 73.4% (self-reported); Honcho 63.0% (self-reported); BEAM paper, best baseline 35.8% (self-reported). Reference line: no memory, 51.1%.">
+<title>Horizontal bar chart of BEAM-100K accuracy, highest first: past.dev (as published) 92.1% (self-reported); past.dev (re-judged) 91.4%; Marrow, extraction on 90.6%; Marrow, extraction off 89.5%; Mastra Observational Memory 83.3% (self-reported); Exabase M-1 76.9% (self-reported); Hindsight 73.4% (self-reported); Honcho 63.0% (self-reported); BEAM paper, best baseline 35.8% (self-reported). Reference line: no memory, 51.1%.</title>
 <defs><pattern id="sr-light" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="#8b949e" fill-opacity=".12"/><rect width="1.6" height="5" fill="#8b949e" fill-opacity=".75"/></pattern></defs>
 <text x="0" y="18" font-size="14" font-weight="600" fill="#1f2328">BEAM-100K accuracy<tspan font-weight="400" fill="#59636e" dx="8">share of questions answered correctly, %</tspan></text>
 <text x="550.4" y="48" font-size="11" fill="#59636e" text-anchor="middle">no memory, 51.1%</text>
@@ -15,14 +15,14 @@
 <path d="M300 109H743.9A4 4 0 0 1 747.9 113V119A4 4 0 0 1 743.9 123H300Z" fill="#8b949e"/>
 <text x="755.9" y="120.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" fill="#1f2328">91.4</text>
 </g>
-<g><title>Marrow, cheap-LLM mode: 90.6% (~$0.05/conversation with Claude Haiku 5.5)</title>
-<text x="0" y="154" font-size="14" font-weight="600" fill="#1f2328">Marrow, cheap-LLM mode</text>
+<g><title>Marrow, extraction on: 90.6% (~$0.05/conversation with Claude Haiku 5.5)</title>
+<text x="0" y="154" font-size="14" font-weight="600" fill="#1f2328">Marrow, extraction on</text>
 <text x="0" y="169" font-size="11.5" fill="#59636e">~$0.05/conversation with Claude Haiku 5.5</text>
 <path d="M300 149H739.9A4 4 0 0 1 743.9 153V159A4 4 0 0 1 739.9 163H300Z" fill="#d6304a"/>
 <text x="751.9" y="160.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" font-weight="600" fill="#1f2328">90.6</text>
 </g>
-<g><title>Marrow, no-LLM mode: 89.5% (0 model tokens to store)</title>
-<text x="0" y="194" font-size="14" font-weight="600" fill="#1f2328">Marrow, no-LLM mode</text>
+<g><title>Marrow, extraction off: 89.5% (0 model tokens to store)</title>
+<text x="0" y="194" font-size="14" font-weight="600" fill="#1f2328">Marrow, extraction off</text>
 <text x="0" y="209" font-size="11.5" fill="#59636e">0 model tokens to store</text>
 <path d="M300 189H734.5A4 4 0 0 1 738.5 193V199A4 4 0 0 1 734.5 203H300Z" fill="#d6304a"/>
 <text x="746.5" y="200.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" font-weight="600" fill="#1f2328">89.5</text>
