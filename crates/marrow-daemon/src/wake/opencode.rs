@@ -47,21 +47,12 @@ impl Waker for OpencodeWaker {
             Err(ureq::Error::Status(code, _)) => {
                 WakeOutcome::Failed(format!("opencode: HTTP {code}"))
             }
-            // ponytail: connected and sent, no answer in time = the server is busy running the
-            // turn (the endpoint may answer only when it ends). Switch to an async prompt
-            // endpoint if opencode documents one for this route.
-            Err(ureq::Error::Transport(t)) if timed_out(&t) => WakeOutcome::Pushed,
+            // No answer in time proves nothing was taken: the message stays for the session's
+            // next read instead of counting as delivered. (If the endpoint only answers when
+            // the turn ends, that shows the message twice, never zero times.)
             Err(e) => WakeOutcome::Failed(format!("opencode: {e}")),
         }
     }
-}
-
-fn timed_out(t: &ureq::Transport) -> bool {
-    use std::io::ErrorKind::{TimedOut, WouldBlock};
-    t.kind() == ureq::ErrorKind::Io
-        && std::error::Error::source(t)
-            .and_then(|s| s.downcast_ref::<std::io::Error>())
-            .is_some_and(|e| matches!(e.kind(), TimedOut | WouldBlock))
 }
 
 #[cfg(test)]
@@ -147,12 +138,12 @@ mod tests {
     }
 
     #[test]
-    fn busy_server_counts_as_pushed() {
+    fn a_server_that_never_answers_is_not_a_delivery() {
         let (base, h) = serve(None);
-        assert_eq!(
+        assert!(matches!(
             OpencodeWaker.wake(&addr(&base, "ses_1"), &env(Priority::Now)),
-            WakeOutcome::Pushed
-        );
+            WakeOutcome::Failed(_)
+        ));
         h.join().unwrap();
     }
 
