@@ -116,7 +116,7 @@ Marrow in cheap-LLM mode scored 90.6% against past.dev's 91.4%, 0.8 points behin
 
 <sub>(1) Marrow's settings were chosen by looking at results on these same 400 questions: conversations 1-5 for tuning, and all 20 while diagnosing losses. Read Marrow's numbers as best case on this split. (2) Each system was run once. Re-judging identical answers moves a 100-question score by about one point. (3) The harness's answer prompt includes hints from the gold annotations, so six categories score near 100% with no memory at all. Memory-bound is the mean of the five categories that need retrieval. (4) The no-memory row covers 160 of the 400 questions. Protocol: 20 conversations, 400 questions in 10 categories. Answerer and judge: openai/gpt-5.6-luna. Evidence budget 8,000 tokens, at most 100 results, recall as of each question's time. One run per system. Paired comparisons use a conversation-clustered bootstrap with 10,000 resamples.</sub>
 
-To reproduce, run the harness with these Marrow settings. The cheap-LLM mode (`--enrich-all`) and `--whole-turn-tokens` are on the `feat/marrow-v2` branch and not in a release yet.
+To reproduce, run the harness with these Marrow settings. The cheap-LLM mode (`--enrich-all`) and `--whole-turn-tokens` need Marrow 1.0.0 or later.
 
 ```sh
 # Marrow no-LLM

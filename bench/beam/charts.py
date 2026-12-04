@@ -260,7 +260,7 @@ def readme_block():
         + f" Protocol: {escape(DATA['protocol'], quote=False)}</sub>",
         "",
         "To reproduce, run the harness with these Marrow settings. The cheap-LLM mode (`--enrich-all`) and"
-        " `--whole-turn-tokens` are on the `feat/marrow-v2` branch and not in a release yet.",
+        " `--whole-turn-tokens` need Marrow 1.0.0 or later.",
         "",
         "```sh",
         configs,
