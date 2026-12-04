@@ -219,6 +219,10 @@ pub struct Message {
     /// history). Lets the turn-boundary hook inject only what was NOT already pushed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryState>,
+    /// A push of this message into the reader is under way right now (unread `Inbox` only). The
+    /// turn-boundary hook leaves it for the push, and shows it later if the push fails.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_flight: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

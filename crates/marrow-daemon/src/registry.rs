@@ -44,10 +44,11 @@ pub fn pid_alive(_pid: u32) -> bool {
 }
 
 /// One process of this vendor hosts many conversations at once, and outlives each of them: every
-/// Codex thread runs inside a shared `codex app-server`. Its pid therefore names no session and
-/// proves none alive. Claude Code is the opposite: one process, one conversation.
+/// Codex thread runs inside a shared `codex app-server`, every opencode session inside one
+/// opencode server. Its pid therefore names no session and proves none alive. Claude Code is the
+/// opposite: one process, one conversation.
 fn shares_a_process(v: Vendor) -> bool {
-    v == Vendor::Codex
+    matches!(v, Vendor::Codex | Vendor::Opencode)
 }
 
 /// A Codex session that can be pushed into is also checked against the threads its app-server
@@ -101,8 +102,9 @@ pub fn get(conn: &Connection, session: &str) -> rusqlite::Result<Option<SessionI
 /// End a session. One whose vendor gave it an id can come back as the same conversation (a Codex
 /// thread reopened, `claude --resume`): it is retired instead of forgotten. [`register`] gives it
 /// the same session id back, so it is still in its rooms and its unread mail is still its own.
-/// While it is away its room memberships count as closed, so it holds no room open. Any other
-/// session is forgotten everywhere except message history.
+/// Being away closes nothing: a room it had open stays open for its return, and what is said
+/// there meanwhile is recorded for it (see `Daemon::send`). Any other session is forgotten
+/// everywhere except message history.
 pub fn remove(conn: &Connection, session: &str) -> rusqlite::Result<()> {
     let retired = conn.execute(
         "INSERT OR REPLACE INTO retired (vendor, external_id, session, label)
@@ -112,10 +114,6 @@ pub fn remove(conn: &Connection, session: &str) -> rusqlite::Result<()> {
     )?;
     conn.execute("DELETE FROM sessions WHERE session = ?1", params![session])?;
     if retired > 0 {
-        conn.execute(
-            "UPDATE room_members SET closed = 1 WHERE session = ?1",
-            params![session],
-        )?;
         return Ok(());
     }
     conn.execute(
@@ -382,10 +380,6 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
     };
     if back_session.is_some() {
         tx.execute("DELETE FROM retired WHERE session = ?1", params![session])?;
-        tx.execute(
-            "UPDATE room_members SET closed = 0 WHERE session = ?1",
-            params![session],
-        )?;
     }
     tx.execute(
         "INSERT INTO sessions (session, vendor, label, project, agent_pid, external_id, wake, wake_path, registered_at, last_seen)
@@ -414,9 +408,9 @@ pub fn touch(conn: &Connection, session: &str, now: i64) -> rusqlite::Result<()>
 /// Resolve the caller, in this exact order: `wake_path`, then `external_id`, then each of
 /// `ancestor_pids` (nearest first) as an `agent_pid`. Only live sessions match.
 ///
-/// A Codex thread's session is found by its thread id alone. Its `agent_pid` is the app-server
-/// every other Codex thread also runs in, so matching on it would let one conversation read and
-/// speak as another.
+/// A Codex thread's session (or an opencode session's) is found by its vendor id alone. Its
+/// `agent_pid` is the server every other conversation of that vendor also runs in, so matching
+/// on it would let one conversation read and speak as another.
 pub fn whoami(
     conn: &Connection,
     wake_path: Option<&str>,
@@ -437,7 +431,7 @@ pub fn whoami(
     for pid in ancestor_pids {
         let s = one(
             conn,
-            "agent_pid = ?1 AND NOT (vendor = 'codex' AND external_id IS NOT NULL)
+            "agent_pid = ?1 AND NOT (vendor IN ('codex', 'opencode') AND external_id IS NOT NULL)
              ORDER BY last_seen DESC",
             params![pid],
         )?;
@@ -584,6 +578,34 @@ mod tests {
         assert_eq!(again.session, anon.session);
     }
 
+    /// The same hijack Codex had, one vendor over: every session of one opencode server
+    /// registers from under that server's pid.
+    #[cfg(unix)]
+    #[test]
+    fn opencode_sessions_under_one_server_pid_are_separate_sessions() {
+        let (_t, mut c) = db();
+        let server = std::process::id();
+        let oc = |c: &mut Connection, ext, t| {
+            register(c, args(Vendor::Opencode, ext, Some(server)), t).unwrap()
+        };
+        let (a, b) = (oc(&mut c, Some("ses_a"), 1), oc(&mut c, Some("ses_b"), 2));
+        assert_ne!(a.session, b.session, "B must not take A's session over");
+        assert_eq!(
+            get(&c, &a.session).unwrap().unwrap().external_id.as_deref(),
+            Some("ses_a")
+        );
+        let who = |c: &Connection, ext| whoami(c, None, ext, &[server], 3).unwrap();
+        assert_eq!(who(&c, Some("ses_a")).unwrap().session, a.session);
+        assert!(who(&c, Some("ses_c")).is_none() && who(&c, None).is_none());
+        // An opencode that names no session keeps the one session per server it always had.
+        let anon = oc(&mut c, None, 4);
+        assert!(anon.session != a.session && anon.session != b.session);
+        assert_eq!(who(&c, None).unwrap().session, anon.session);
+        assert_eq!(oc(&mut c, None, 5).session, anon.session);
+        // The shared pid outlives every session, so it cannot keep one alive for ever.
+        assert!(!is_alive(&a, PIDLESS_TTL_SECS + 2));
+    }
+
     /// A Codex thread reopened, or `claude --resume`: the vendor id is the same, so the session is.
     #[test]
     fn a_conversation_that_comes_back_is_the_same_session() {
@@ -607,11 +629,11 @@ mod tests {
             .unwrap()
         };
 
-        // Gone: not addressable, and it holds no room open.
+        // Gone: not addressable. Its membership is kept as it was: being away closes nothing.
         remove(&c, &a.session).unwrap();
         assert!(get(&c, &a.session).unwrap().is_none());
         assert_eq!(presence(&c, "/p", 2).unwrap().len(), 1);
-        assert_eq!(member(&c), Some(1));
+        assert_eq!(member(&c), Some(0));
 
         // Back: the same id and label, still in its room, its read cursor intact.
         let back = register(&mut c, args(Vendor::Codex, Some("A"), None), 3).unwrap();

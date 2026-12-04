@@ -945,3 +945,4 @@ mod tests {
         assert!(!n.contains('\u{1b}') && !n.contains('\r'), "{n:?}");
     }
 }
+            in_flight: false,
