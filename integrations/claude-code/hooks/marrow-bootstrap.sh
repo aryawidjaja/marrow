@@ -27,8 +27,10 @@ brief="$("$marrow" --root "$root" bootstrap "resume work on this project" --by c
 [ -n "$brief" ] || exit 0
 
 # Drift nudge: if the binary was upgraded since setup last ran, tell the agent to finish the update.
+# The stamp beside this script belongs to the setup that is running; a project's own stamp can be left
+# over from hooks that are no longer registered. The plugin has none, so it falls back to the global one.
 ver="$("$marrow" --version 2>/dev/null | awk '{print $NF}')"
-stamp="$(cat "$root/.claude/.marrow-version" 2>/dev/null || cat "$HOME/.claude/.marrow-version" 2>/dev/null || true)"
+stamp="$(cat "$(dirname "$0")/../.marrow-version" 2>/dev/null || cat "$HOME/.claude/.marrow-version" 2>/dev/null || true)"
 if [ -n "$ver" ] && [ -n "$stamp" ] && [ "$ver" != "$stamp" ]; then
   brief="$brief
 
