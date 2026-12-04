@@ -22,6 +22,8 @@ pub const TOOLS: &[&str] = &["mem_ask", "mem_reply", "mem_inbox", "mem_rooms", "
 const INDEX_BODY_CHARS: usize = 300;
 /// Most lines the turn-boundary hook may inject.
 const NOTICE_LINES: usize = 5;
+/// Unread messages the turn-boundary hook looks at (the daemon's page limit).
+const NOTICE_WINDOW: u32 = 200;
 
 pub fn definitions() -> Vec<Value> {
     let def = |name: &str, desc: &str, schema: Value| json!({"name": name, "description": desc, "inputSchema": schema});
@@ -724,21 +726,36 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
     if me.project != project || !client::valid_session_id(&me.session) {
         return None;
     }
-    let msgs = messages(
-        rpc(Request::Inbox {
-            session: me.session.clone(),
-            room: None,
-            limit: Some(200),
-        })
-        .ok()?,
-    )
-    .ok()?;
+    let unread = || {
+        messages(
+            rpc(Request::Inbox {
+                session: me.session.clone(),
+                room: None,
+                limit: Some(NOTICE_WINDOW),
+            })
+            .ok()?,
+        )
+        .ok()
+    };
+    let mut msgs = unread()?;
     let mark = marrow_daemon::paths::run_dir().join("shown");
     let file = mark.join(&me.session);
     let shown: i64 = std::fs::read_to_string(&file)
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
+    // The inbox is read oldest first from the ack cursor, and nothing makes an agent ack. Once a
+    // full window of already-handled mail sits there, newer messages would never be seen here.
+    // ponytail: ack what this hook has already dealt with to move the window on; give `Inbox` an
+    // `after` id if hooks should ever leave the agent's cursor alone.
+    if msgs.len() == NOTICE_WINDOW as usize && msgs.last().is_some_and(|m| m.id <= shown) {
+        rpc(Request::Ack {
+            session: me.session.clone(),
+            until: shown,
+        })
+        .ok()?;
+        msgs = unread()?;
+    }
     let fresh: Vec<&Message> = msgs
         .iter()
         .filter(|m| m.id > shown && m.kind == MsgKind::Normal)
