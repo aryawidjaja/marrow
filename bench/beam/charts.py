@@ -232,10 +232,6 @@ def readme_block():
         f'  <img src="assets/{stem}-light.svg" width="880" alt="{escape(alt)}">',
         "</picture>",
     ]
-    configs = "\n\n".join(
-        f"# {short(r['system'])}\n" + "\n".join(s.strip() for s in r["config"].split(";"))
-        for r in sorted(MEASURED, key=lambda r: "cheap" in r["system"]) if r.get("config")
-    )
     out = [
         f"[{DATA['benchmark']}]({DATA['benchmark_url']}) asks questions about long chat histories that span many sessions,"
         " so it measures how much a model can answer from what a memory system retrieves.",
@@ -259,12 +255,7 @@ def readme_block():
         "<sub>" + " ".join(f"({i}) {escape(d, quote=False)}" for i, d in enumerate(DATA["disclosures"], 1))
         + f" Protocol: {escape(DATA['protocol'], quote=False)}</sub>",
         "",
-        "To reproduce, run the harness with these Marrow settings. The cheap-LLM mode (`--enrich-all`) and"
-        " `--whole-turn-tokens` need Marrow 1.0.0 or later.",
-        "",
-        "```sh",
-        configs,
-        "```",
+        "Reproduce the runs: [bench/beam/README.md](bench/beam/README.md)",
         "",
         "<details>",
         "<summary>Every number as a table</summary>",

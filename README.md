@@ -33,7 +33,8 @@ marrow status
 ```
 
 In Claude Code you can install the plugin instead of running `marrow setup`. It still needs the
-binaries from step 1:
+binaries from step 1, and it does not register the MCP server, so also run
+`claude mcp add marrow -s user -- marrow-mcp --root .` once:
 
 ```
 /plugin marketplace add aryawidjaja/marrow
@@ -88,8 +89,8 @@ that include them, on-device embeddings, so writes cost no tokens and nothing le
 (any OpenAI-compatible endpoint; the default is Claude Haiku 5.5 through OpenRouter) pulls cited,
 typed facts out of the text. At search time, a fact whose value changed over time is labelled with
 when it was replaced. `marrow enrich off` switches it back, and `marrow enrich status` shows the
-current mode. In Claude Code the same switch is the `/marrow-enrich` command. Neither the extraction pass
-nor the command is in a release yet. [Benchmark](#benchmark) shows what each mode scores.
+current mode. In Claude Code the same switch is the `/marrow-enrich` command. [Benchmark](#benchmark)
+shows what each mode scores.
 
 ## Benchmark
 
@@ -116,17 +117,7 @@ Marrow in cheap-LLM mode scored 90.6% against past.dev's 91.4%, 0.8 points behin
 
 <sub>(1) Marrow's settings were chosen by looking at results on these same 400 questions: conversations 1-5 for tuning, and all 20 while diagnosing losses. Read Marrow's numbers as best case on this split. (2) Each system was run once. Re-judging identical answers moves a 100-question score by about one point. (3) The harness's answer prompt includes hints from the gold annotations, so six categories score near 100% with no memory at all. Memory-bound is the mean of the five categories that need retrieval. (4) The no-memory row covers 160 of the 400 questions. Protocol: 20 conversations, 400 questions in 10 categories. Answerer and judge: openai/gpt-5.6-luna. Evidence budget 8,000 tokens, at most 100 results, recall as of each question's time. One run per system. Paired comparisons use a conversation-clustered bootstrap with 10,000 resamples.</sub>
 
-To reproduce, run the harness with these Marrow settings. The cheap-LLM mode (`--enrich-all`) and `--whole-turn-tokens` need Marrow 1.0.0 or later.
-
-```sh
-# Marrow no-LLM
-marrow import --chunk-tokens 120
-marrow search --json --weight 0.5
-
-# Marrow cheap-LLM
-marrow import --chunk-tokens 120 --enrich-all
-marrow search --json --weight 0.5 --group-turns --chronological --whole-turn-tokens 6000
-```
+Reproduce the runs: [bench/beam/README.md](bench/beam/README.md)
 
 <details>
 <summary>Every number as a table</summary>
@@ -186,9 +177,10 @@ Self-reported. Each vendor's own published BEAM-100K number, with its own answer
 - Each project has a `.marrow/` directory. SQLite holds the memories, the FTS5 and vector indexes
   and the access grants. Every memory is also exported as a markdown file under `.marrow/memory/`,
   and `marrow doctor` rebuilds the index from those files.
-- In Claude Code and Codex, hooks brief the session when it starts. In Claude Code they also claim
-  a file before an edit, so two sessions do not edit it at once. If Marrow or `jq` is missing, the
-  hooks let the edit through.
+- In Claude Code, hooks brief the session when it starts and claim a file before an edit, so two
+  sessions do not edit it at once. If Marrow or `jq` is missing, the hooks let the edit through. In
+  Codex, two hooks register the session and deliver messages; its `AGENTS.md` block tells it to call
+  `mem_bootstrap` for the briefing.
 - `marrowd` starts on demand, keeps the message store and the list of live sessions, and exits
   when idle. It runs on macOS and Linux. On Windows, messages arrive at the next turn.
 - A project stays local until you run `marrow share`, which routes its memory tools to a
@@ -200,7 +192,7 @@ Self-reported. Each vendor's own published BEAM-100K number, with its own answer
 | Client | Memory tools | Session briefing | Woken by a message | Setup |
 |---|---|---|---|---|
 | Claude Code | yes | automatic | yes | `marrow setup` |
-| Codex | yes | automatic | yes | `marrow setup` |
+| Codex | yes | on request | yes | `marrow setup` |
 | Cursor, other MCP clients | yes | on request | on the next turn | one line of config |
 | Claude Desktop | yes | no | no | [`.mcpb` bundle](https://github.com/aryawidjaja/marrow/releases/latest) |
 
