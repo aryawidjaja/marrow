@@ -138,7 +138,7 @@ fn two_codex_threads_under_one_app_server_stay_apart() {
     assert!(r.contains("codex-marrow pushing"), "{r}");
     assert!(wait_for(|| pushes(&log).len() == 1));
     let from_b = ("thread-a".to_string(), "codex-marrow-2".to_string());
-    assert_eq!(pushes(&log), [from_b.clone()]);
+    assert_eq!(pushes(&log), std::slice::from_ref(&from_b));
     let room = r.split_whitespace().nth(3).unwrap().trim_end_matches(':');
 
     // A answers: sent as A, pushed into B's thread.

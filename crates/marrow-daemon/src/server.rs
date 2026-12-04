@@ -1764,7 +1764,7 @@ mod tests {
         // Send to A and run its wake inline, as a worker would. Returns A's delivery.
         let ask_a = |body: &str| {
             let (r, jobs) = t.d.send(msg(&asker.session, &[&a.label], body)).unwrap();
-            assert_eq!(woken(&jobs), [a.session.clone()]);
+            assert_eq!(woken(&jobs), std::slice::from_ref(&a.session));
             let out = t.d.do_wake(&jobs[0]);
             t.d.record_outcome(&jobs[0], out);
             t.d.conn()
