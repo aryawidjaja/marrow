@@ -45,12 +45,15 @@ pub enum WakeAddress {
     /// Codex shared app-server control socket (`$CODEX_HOME/app-server-control/app-server-control.sock`)
     /// and the thread to drive with `turn/start` (idle) or `turn/steer` (mid-turn).
     CodexAppServer { socket: String, thread_id: String },
-    /// opencode HTTP server and its session id (`POST /api/session/{id}/prompt`).
+    /// opencode HTTP server and its session id (`POST /api/session/{id}/prompt`). Nothing
+    /// constructs this yet: opencode does not tell an MCP server its server URL or credentials
+    /// (see `wake/opencode.rs`), so opencode sessions register as `HookOnly`.
     OpencodeHttp {
         base_url: String,
         session_id: String,
     },
-    /// No push path. Delivered at the next turn boundary by hooks or the tool-result notice.
+    /// No push path. Hooks deliver at the next turn boundary (Claude Code, Codex); a client
+    /// without Marrow hooks (opencode, Cursor) sees its messages when it calls `mem_inbox`.
     HookOnly,
 }
 

@@ -138,6 +138,8 @@ pub fn vendor_from(name: &str) -> Vendor {
 
 /// How this process can be woken, from what its agent exported. The Claude socket is only trusted
 /// for a Claude session: another agent started from a Claude shell inherits that variable.
+/// opencode is `HookOnly` on purpose: it exports neither its server URL nor a credential to MCP
+/// servers (see `marrow_daemon::wake::opencode`), and a guessed address would be worse than none.
 pub fn wake_from_env(vendor: Vendor, external_id: Option<&str>) -> WakeAddress {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     match vendor {
@@ -664,7 +666,11 @@ pub fn render_who(sessions: &[SessionInfo], me: Option<&str>) -> String {
             WakeAddress::ClaudeSocket { .. } => "push",
             WakeAddress::CodexAppServer { .. } => "push",
             WakeAddress::OpencodeHttp { .. } => "push",
-            WakeAddress::HookOnly => "next turn",
+            // Hooks deliver at the next turn; a vendor Marrow has no hooks for sees mem_inbox only.
+            WakeAddress::HookOnly if matches!(s.vendor, Vendor::ClaudeCode | Vendor::Codex) => {
+                "next turn"
+            }
+            WakeAddress::HookOnly => "reads mem_inbox",
         };
         let you = if Some(s.session.as_str()) == me {
             ", you"
@@ -808,6 +814,10 @@ mod tests {
         assert_eq!(vendor_from("claude-code"), Vendor::ClaudeCode);
         assert_eq!(vendor_from("codex-mcp-client"), Vendor::Codex);
         assert_eq!(vendor_from("whatever"), Vendor::Other);
+        // No push address is invented for a vendor that does not export one.
+        for v in [Vendor::Opencode, Vendor::Cursor, Vendor::Other] {
+            assert_eq!(wake_from_env(v, Some("ses_1")), WakeAddress::HookOnly);
+        }
         assert_eq!(
             recipients(&json!({"to": "a, b"})),
             vec!["a".to_string(), "b".to_string()]

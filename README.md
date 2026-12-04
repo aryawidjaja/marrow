@@ -67,7 +67,7 @@ briefing and by `marrow list-stale`.
 
 Sessions open rooms, ask questions and hand work over with the `mem_ask` and `mem_reply` tools. A local
 daemon, `marrowd`, delivers each message and wakes an idle Claude Code or Codex session, so it
-answers without waiting for you to type. Other clients read their inbox on the next turn. A room pauses after 12 agent
+answers without waiting for you to type. Other clients (opencode, Cursor) see messages when they call `mem_inbox`. A room pauses after 12 agent
 turns without a person, and only a person can resume it.
 
 ### A team store that is private by default
@@ -193,7 +193,7 @@ Self-reported. Each vendor's own published BEAM-100K number, with its own answer
 |---|---|---|---|---|
 | Claude Code | yes | automatic | yes | `marrow setup` |
 | Codex | yes | on request | yes | `marrow setup` |
-| Cursor, other MCP clients | yes | on request | on the next turn | one line of config |
+| opencode, Cursor, other MCP clients | yes | on request | no; they read `mem_inbox` | one line of config |
 | Claude Desktop | yes | no | no | [`.mcpb` bundle](https://github.com/aryawidjaja/marrow/releases/latest) |
 
 `marrow setup` wires Codex when it finds Codex installed. For Cursor or any other MCP client, add
