@@ -25,6 +25,9 @@ pub const WAKE_QUEUE: usize = 256;
 /// Bodies handed to wakers are capped; the full text stays readable through `Inbox`.
 pub const ENVELOPE_BODY_BYTES: usize = 2000;
 pub const SWEEP_EVERY_SECS: i64 = 300;
+/// A Codex window can close at any moment while its app-server lives on, so its sessions are
+/// checked against the app-server more often than pids are swept.
+pub const CODEX_SWEEP_EVERY_SECS: i64 = 30;
 pub const RETAIN_EVERY_SECS: i64 = 3600;
 pub const IDLE_EXIT_SECS: i64 = 1800;
 
@@ -62,6 +65,7 @@ pub struct Daemon {
     wake_log: Option<PathBuf>,
     started: i64,
     last_sweep: AtomicI64,
+    last_codex_sweep: AtomicI64,
     last_retain: AtomicI64,
     queue: Mutex<Option<SyncSender<WakeJob>>>,
     /// Open connections right now.
@@ -93,6 +97,7 @@ impl Daemon {
             wake_log,
             started: t,
             last_sweep: AtomicI64::new(0),
+            last_codex_sweep: AtomicI64::new(0),
             last_retain: AtomicI64::new(t),
             queue: Mutex::new(None),
             active: AtomicUsize::new(0),
@@ -189,8 +194,56 @@ impl Daemon {
         }
     }
 
-    /// Lazy housekeeping on access: dead-session sweep (≤ every 5 min), retention (≤ hourly).
+    /// A Codex thread can only be pushed through the app-server that has it open. Codex also
+    /// runs threads in other processes (an IDE extension's own app-server); asked to wake one of
+    /// those, the shared app-server would load its own copy and run the turn where nobody sees
+    /// it. Such a session is delivered to at its turn boundary instead.
+    fn pushable(&self, wake: WakeAddress) -> WakeAddress {
+        match &wake {
+            WakeAddress::CodexAppServer { socket, thread_id }
+                if self.wake_log.is_none()
+                    && !wake::codex::loaded_threads(socket)
+                        .is_some_and(|open| open.contains(thread_id)) =>
+            {
+                WakeAddress::HookOnly
+            }
+            _ => wake,
+        }
+    }
+
+    /// End the Codex sessions whose thread their app-server no longer has open (the window was
+    /// closed), and refresh the ones it has. An app-server that does not answer decides nothing:
+    /// if it is gone, its pid ends its sessions.
+    // ponytail: one bounded (1 s) probe per distinct app-server socket, on a request thread. A
+    // machine has one; move this to a worker if several hung ones ever stall a request.
+    pub(crate) fn sweep_codex(&self, now: i64) {
+        if self.wake_log.is_some() {
+            return;
+        }
+        let Ok(threads) = registry::codex_threads(&self.conn()) else {
+            return;
+        };
+        let mut open = std::collections::HashMap::new();
+        for (session, socket, thread) in threads {
+            let open = open
+                .entry(socket)
+                .or_insert_with_key(|s| wake::codex::loaded_threads(s));
+            let c = self.conn();
+            let _ = match open {
+                Some(open) if open.contains(&thread) => registry::touch(&c, &session, now),
+                Some(_) => registry::remove(&c, &session),
+                None => Ok(()),
+            };
+        }
+    }
+
+    /// Lazy housekeeping on access: dead-session sweep (≤ every 5 min), closed Codex windows
+    /// (≤ every 30 s), retention (≤ hourly).
     fn housekeeping(&self, now: i64) {
+        if now - self.last_codex_sweep.load(Ordering::Relaxed) >= CODEX_SWEEP_EVERY_SECS {
+            self.last_codex_sweep.store(now, Ordering::Relaxed);
+            self.sweep_codex(now);
+        }
         if now - self.last_sweep.load(Ordering::Relaxed) >= SWEEP_EVERY_SECS {
             self.last_sweep.store(now, Ordering::Relaxed);
             let _ = registry::sweep(&self.conn(), now);
@@ -203,6 +256,7 @@ impl Daemon {
 
     /// Live sessions after a forced sweep (for the idle-exit decision).
     pub fn live_sessions(&self) -> i64 {
+        self.sweep_codex(now());
         let c = self.conn();
         let _ = registry::sweep(&c, now());
         registry::count(&c).unwrap_or(0)
@@ -238,7 +292,7 @@ impl Daemon {
                         label,
                         agent_pid,
                         external_id,
-                        wake,
+                        wake: self.pushable(wake),
                     };
                     let r = registry::register(&mut self.conn(), a, t).map_err(db_err);
                     if let Ok(s) = &r {
@@ -1678,6 +1732,87 @@ mod tests {
         assert!(
             matches!(t.d.handle(Request::Presence { project: "/p".into() }), Response::Sessions(v) if v.is_empty())
         );
+    }
+
+    /// The 2026-12-04 incident against a stand-in app-server: two Codex windows in one project,
+    /// both registering from under the one shared app-server pid.
+    #[cfg(unix)]
+    #[test]
+    fn each_codex_window_is_its_own_session_and_a_closed_one_is_never_pushed_into() {
+        let t = daemon(Limits::default());
+        let open = Arc::new(Mutex::new(vec!["thread-a".to_string(), "thread-b".into()]));
+        let (_dir, socket, seen) = crate::wake::codex::tests::app_server(Arc::clone(&open));
+        let codex = |thread: &str| match t.d.handle(Request::Register {
+            vendor: Vendor::Codex,
+            project: "/p".into(),
+            label: None,
+            agent_pid: Some(std::process::id()),
+            external_id: Some(thread.into()),
+            wake: WakeAddress::CodexAppServer {
+                socket: socket.clone(),
+                thread_id: thread.into(),
+            },
+        }) {
+            Response::Session(s) => s,
+            r => panic!("{r:?}"),
+        };
+        let (a, b) = (codex("thread-a"), codex("thread-b"));
+        assert_ne!(a.session, b.session);
+        assert_eq!([&*a.label, &*b.label], ["codex-p", "codex-p-2"]);
+        let asker = reg(&t.d, Vendor::ClaudeCode, "c", sock("c"));
+
+        // Send to A and run its wake inline, as a worker would. Returns A's delivery.
+        let ask_a = |body: &str| {
+            let (r, jobs) = t.d.send(msg(&asker.session, &[&a.label], body)).unwrap();
+            assert_eq!(woken(&jobs), [a.session.clone()]);
+            let out = t.d.do_wake(&jobs[0]);
+            t.d.record_outcome(&jobs[0], out);
+            t.d.conn()
+                .query_row(
+                    "SELECT state, note FROM deliveries WHERE msg_id = ?1 AND session = ?2",
+                    params![r.msg_id, a.session],
+                    |x| Ok((x.get::<_, String>(0)?, x.get::<_, Option<String>>(1)?)),
+                )
+                .unwrap()
+        };
+        let calls = |method: &str, thread: &str| {
+            let seen = seen.lock().unwrap();
+            seen.iter()
+                .filter(|f| f["method"] == method && f["params"]["threadId"] == thread)
+                .count()
+        };
+
+        assert_eq!(ask_a("is the schema final?"), ("pushed".into(), None));
+        assert_eq!(calls("turn/start", "thread-a"), 1);
+        assert!(!seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|f| f["params"]["threadId"] == "thread-b"));
+        assert!(t.d.inbox(&b.session, None, None).unwrap().is_empty());
+
+        // A's window closes; the app-server, and so A's agent pid, lives on. The message must
+        // not be pushed (that would load the thread and run a turn nobody sees): it stays
+        // unread for the turn boundary.
+        open.lock().unwrap().retain(|t| t != "thread-a");
+        let (state, note) = ask_a("and the migration?");
+        assert_eq!(state, "recorded");
+        assert!(note.unwrap().contains("not open in any window"));
+        assert_eq!(calls("thread/resume", "thread-a"), 1);
+        assert_eq!(calls("turn/start", "thread-a"), 1);
+
+        // The closed window's session ends; the open one's does not.
+        t.d.sweep_codex(now());
+        let live = match t.d.handle(Request::Presence {
+            project: "/p".into(),
+        }) {
+            Response::Sessions(v) => v.into_iter().map(|s| s.session).collect::<Vec<_>>(),
+            r => panic!("{r:?}"),
+        };
+        assert!(!live.contains(&a.session) && live.contains(&b.session));
+
+        // A thread this app-server does not host (an IDE's own) gets no push address at all.
+        assert_eq!(codex("thread-elsewhere").wake, WakeAddress::HookOnly);
     }
 
     #[test]

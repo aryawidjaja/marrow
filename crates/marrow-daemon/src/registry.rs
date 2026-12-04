@@ -43,10 +43,22 @@ pub fn pid_alive(_pid: u32) -> bool {
     true
 }
 
+/// One process of this vendor hosts many conversations at once, and outlives each of them: every
+/// Codex thread runs inside a shared `codex app-server`. Its pid therefore names no session and
+/// proves none alive. Claude Code is the opposite: one process, one conversation.
+fn shares_a_process(v: Vendor) -> bool {
+    v == Vendor::Codex
+}
+
+/// A Codex session that can be pushed into is also checked against the threads its app-server
+/// has loaded ([`codex_threads`], driven by the server): that is what ends it when its window
+/// closes. Here its pid can only prove it dead.
 pub fn is_alive(s: &SessionInfo, now: i64) -> bool {
+    let fresh = now - s.last_seen < PIDLESS_TTL_SECS;
     match s.agent_pid {
+        Some(pid) if shares_a_process(s.vendor) => fresh && pid_alive(pid),
         Some(pid) => pid_alive(pid),
-        None => now - s.last_seen < PIDLESS_TTL_SECS,
+        None => fresh,
     }
 }
 
@@ -146,6 +158,24 @@ pub fn sweep(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// Every session pushed through a Codex app-server, as (session, socket, thread id).
+pub fn codex_threads(conn: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let mut st = conn.prepare(&format!(
+        "SELECT {COLS} FROM sessions WHERE vendor = 'codex'"
+    ))?;
+    let rows = st.query_map([], row)?;
+    let all = rows.collect::<rusqlite::Result<Vec<SessionInfo>>>()?;
+    Ok(all
+        .into_iter()
+        .filter_map(|s| match s.wake {
+            WakeAddress::CodexAppServer { socket, thread_id } => {
+                Some((s.session, socket, thread_id))
+            }
+            _ => None,
+        })
+        .collect())
 }
 
 /// Local sessions (remote relay participants don't keep the daemon alive).
@@ -260,6 +290,11 @@ pub struct RegisterArgs {
 
 /// Register or refresh. The same session is found by wake path, then (vendor, external_id), then
 /// (vendor, agent_pid) — so a re-register after `/clear` keeps its identity and label.
+///
+/// Where one process hosts many conversations (Codex) the pid step would hand a new thread the
+/// session of whichever thread registered before it. There the external id (the thread id) is
+/// the identity: a pid only finds the session of a caller that has no thread id, and never one
+/// that belongs to a thread.
 pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::Result<SessionInfo> {
     let tx = conn.transaction()?;
     let wp = wake_path(&a.wake);
@@ -274,8 +309,13 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         }
     }
     if existing.is_none() {
-        if let Some(pid) = a.agent_pid {
-            existing = one(&tx, "vendor = ?1 AND agent_pid = ?2", params![vendor, pid])?;
+        let by_pid = match (shares_a_process(a.vendor), &a.external_id) {
+            (false, _) => Some("vendor = ?1 AND agent_pid = ?2"),
+            (true, None) => Some("vendor = ?1 AND agent_pid = ?2 AND external_id IS NULL"),
+            (true, Some(_)) => None,
+        };
+        if let (Some(by_pid), Some(pid)) = (by_pid, a.agent_pid) {
+            existing = one(&tx, by_pid, params![vendor, pid])?;
         }
     }
     // A project change is a new identity in that project's namespace; keep the id, re-label.
@@ -332,6 +372,10 @@ pub fn touch(conn: &Connection, session: &str, now: i64) -> rusqlite::Result<()>
 
 /// Resolve the caller, in this exact order: `wake_path`, then `external_id`, then each of
 /// `ancestor_pids` (nearest first) as an `agent_pid`. Only live sessions match.
+///
+/// A Codex thread's session is found by its thread id alone. Its `agent_pid` is the app-server
+/// every other Codex thread also runs in, so matching on it would let one conversation read and
+/// speak as another.
 pub fn whoami(
     conn: &Connection,
     wake_path: Option<&str>,
@@ -350,7 +394,12 @@ pub fn whoami(
         }
     }
     for pid in ancestor_pids {
-        let s = one(conn, "agent_pid = ?1 ORDER BY last_seen DESC", params![pid])?;
+        let s = one(
+            conn,
+            "agent_pid = ?1 AND NOT (vendor = 'codex' AND external_id IS NOT NULL)
+             ORDER BY last_seen DESC",
+            params![pid],
+        )?;
         if let Some(s) = live(conn, s, now)? {
             return Ok(Some(s));
         }
@@ -458,6 +507,53 @@ mod tests {
         assert!(long.starts_with("claude-x") && long.ends_with("x-marrow"));
         // A project with no usable name leaves just the vendor.
         assert_eq!(compose("claude", "", &project_slug("/")), "claude");
+    }
+
+    /// Every Codex thread registers from under the one shared app-server pid. Each is its own
+    /// session, and a caller that is not a known thread never resolves to one.
+    #[cfg(unix)]
+    #[test]
+    fn codex_threads_under_one_app_server_pid_are_separate_sessions() {
+        let (_t, mut c) = db();
+        let app_server = std::process::id();
+        let a = register(&mut c, args(Vendor::Codex, Some("A"), Some(app_server)), 1).unwrap();
+        let b = register(&mut c, args(Vendor::Codex, Some("B"), Some(app_server)), 2).unwrap();
+        assert_ne!(a.session, b.session);
+        assert_eq!([&*a.label, &*b.label], ["codex-p", "codex-p-2"]);
+        // A's row is untouched: B did not take it over.
+        let kept = get(&c, &a.session).unwrap().unwrap();
+        assert_eq!(kept.external_id.as_deref(), Some("A"));
+        // Re-registering a thread refreshes its own session.
+        let a2 = register(&mut c, args(Vendor::Codex, Some("A"), Some(app_server)), 3).unwrap();
+        assert_eq!((a2.session, a2.label), (a.session.clone(), a.label));
+
+        let who = |c: &Connection, ext| whoami(c, None, ext, &[app_server], 4).unwrap();
+        assert_eq!(who(&c, Some("A")).unwrap().session, a.session);
+        assert_eq!(who(&c, Some("B")).unwrap().session, b.session);
+        // A thread that has not registered, or a caller with no thread id, is nobody: the
+        // shared pid must not make it the most recent thread.
+        assert!(who(&c, Some("C")).is_none());
+        assert!(who(&c, None).is_none());
+
+        // A caller with no thread id gets one session of its own per app-server, and keeps it.
+        let anon = register(&mut c, args(Vendor::Codex, None, Some(app_server)), 5).unwrap();
+        assert!(anon.session != a.session && anon.session != b.session);
+        assert_eq!(who(&c, None).unwrap().session, anon.session);
+        let again = register(&mut c, args(Vendor::Codex, None, Some(app_server)), 6).unwrap();
+        assert_eq!(again.session, anon.session);
+    }
+
+    /// The app-server pid never dies, so it cannot keep a Codex session alive on its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_app_server_pid_does_not_keep_a_codex_session_forever() {
+        let (_t, mut c) = db();
+        let me = std::process::id();
+        let codex = register(&mut c, args(Vendor::Codex, Some("A"), Some(me)), 0).unwrap();
+        let claude = register(&mut c, args(Vendor::ClaudeCode, Some("C"), Some(me)), 0).unwrap();
+        assert!(is_alive(&codex, PIDLESS_TTL_SECS - 1));
+        assert!(!is_alive(&codex, PIDLESS_TTL_SECS + 1));
+        assert!(is_alive(&claude, PIDLESS_TTL_SECS + 1));
     }
 
     #[cfg(unix)]
