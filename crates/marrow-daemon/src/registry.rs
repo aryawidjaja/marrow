@@ -367,7 +367,14 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         .filter(|l| !taken.iter().any(|t| t.eq_ignore_ascii_case(l)));
     let (back_session, back_label) = back.unzip();
     // Its old label names its old project; elsewhere it is labelled afresh.
-    let back_label = back_label.filter(|l: &String| l.ends_with(&slug));
+    // A numbered label (`codex-marrow-4`) is this project's too.
+    let back_label = back_label.filter(|l: &String| {
+        let base = match l.rsplit_once('-') {
+            Some((b, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => b,
+            _ => l.as_str(),
+        };
+        l.ends_with(&slug) || base.ends_with(&slug)
+    });
     let label = keep.unwrap_or_else(|| {
         let fresh = || back_label.unwrap_or_else(|| compose(prefix, "", &slug));
         pick_label(&taken, asked.unwrap_or_else(fresh))
@@ -607,6 +614,20 @@ mod tests {
     }
 
     /// A Codex thread reopened, or `claude --resume`: the vendor id is the same, so the session is.
+    #[test]
+    fn a_conversation_that_comes_back_keeps_its_numbered_label() {
+        // Seen live: codex-marrow-4 came back as codex-marrow-2 because a lower number was free.
+        let (_t, mut c) = db();
+        register(&mut c, args(Vendor::Codex, Some("first"), None), 1).unwrap();
+        let a = register(&mut c, args(Vendor::Codex, Some("A"), None), 1).unwrap();
+        let b = register(&mut c, args(Vendor::Codex, Some("B"), None), 1).unwrap();
+        assert_eq!((&*a.label, &*b.label), ("codex-p-2", "codex-p-3"));
+        remove(&c, &a.session).unwrap();
+        remove(&c, &b.session).unwrap();
+        let back = register(&mut c, args(Vendor::Codex, Some("B"), None), 2).unwrap();
+        assert_eq!((&back.session, &*back.label), (&b.session, "codex-p-3"));
+    }
+
     #[test]
     fn a_conversation_that_comes_back_is_the_same_session() {
         let (_t, mut c) = db();
