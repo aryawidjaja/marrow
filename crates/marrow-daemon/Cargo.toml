@@ -1,0 +1,32 @@
+[package]
+name = "marrow-daemon"
+version = "0.8.0"
+edition = "2021"
+description = "marrowd: the local Marrow daemon — session registry, cross-vendor agent messaging with native wake, loop guard."
+license = "AGPL-3.0-only"
+repository = "https://github.com/aryawidjaja/marrow"
+
+[[bin]]
+name = "marrowd"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+ulid = "1"
+sha2 = "0.10"
+hex = "0.4"
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+ureq = { version = "2", features = ["json"] }
+marrow-store = { path = "../marrow-store" }
+toml = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+tempfile = "3"
+# The cross-machine relay test runs a real gateway on loopback (dev-only cycle via marrow-mcp).
+marrow-server = { path = "../marrow-server" }

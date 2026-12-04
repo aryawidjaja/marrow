@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 262" width="880" height="262" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img" aria-label="Agents call marrow-mcp over MCP. It reads and writes the project store in .marrow: SQLite, a hash-chained ledger and a markdown export. marrowd routes messages and wakes idle Claude Code and Codex sessions.">
+<defs><marker id="a-afb8c1" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="9" markerHeight="9" orient="auto"><path d="M1 1L7 4L1 7" fill="none" stroke="#afb8c1" stroke-width="1.25"/></marker><marker id="a-d6304a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="9" markerHeight="9" orient="auto"><path d="M1 1L7 4L1 7" fill="none" stroke="#d6304a" stroke-width="1.25"/></marker></defs>
+<rect x="30.5" y="8.5" width="189" height="45" rx="8" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="46" y="36" font-size="14" fill="#1f2328">Claude Code</text>
+<path d="M220 31.0 C270 31.0 258 63.0 313 63.0" fill="none" stroke="#afb8c1" stroke-width="1.25" marker-end="url(#a-afb8c1)"/>
+<rect x="30.5" y="78.5" width="189" height="45" rx="8" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="46" y="106" font-size="14" fill="#1f2328">Codex</text>
+<path d="M220 101.0 C270 101.0 258 63.0 313 63.0" fill="none" stroke="#afb8c1" stroke-width="1.25" marker-end="url(#a-afb8c1)"/>
+<rect x="30.5" y="148.5" width="189" height="45" rx="8" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="46" y="176" font-size="14" fill="#1f2328">Cursor, any MCP client</text>
+<path d="M220 171.0 C270 171.0 258 63.0 313 63.0" fill="none" stroke="#afb8c1" stroke-width="1.25" marker-end="url(#a-afb8c1)"/>
+<rect x="318.5" y="32.5" width="249" height="61" rx="8" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="334" y="60" font-size="14" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" fill="#1f2328">marrow-mcp</text>
+<text x="334" y="77" font-size="11.5" fill="#59636e">MCP server: memory and messaging tools</text>
+<rect x="318.5" y="164.5" width="249" height="61" rx="8" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="334" y="192" font-size="14" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" fill="#1f2328">marrowd</text>
+<text x="334" y="209" font-size="11.5" fill="#59636e">keeps and routes messages</text>
+<path d="M443.0 94 V159" fill="none" stroke="#afb8c1" stroke-width="1.25" marker-end="url(#a-afb8c1)"/>
+<path d="M568 63.0 H663" fill="none" stroke="#afb8c1" stroke-width="1.25" marker-end="url(#a-afb8c1)"/>
+<path d="M318 195.0 H22 Q10 195.0 10 183.0 V43.0 Q10 31.0 22 31.0 H25" fill="none" stroke="#d6304a" stroke-width="1.25" stroke-dasharray="4 4" marker-end="url(#a-d6304a)"/>
+<path d="M10 101.0 H25" fill="none" stroke="#d6304a" stroke-width="1.25" stroke-dasharray="4 4" marker-end="url(#a-d6304a)"/>
+<text x="30" y="213.0" font-size="11" fill="#59636e">wakes idle Claude Code and Codex sessions</text>
+<rect x="668.5" y="8.5" width="211" height="217" rx="8" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="684" y="36" font-size="14" fill="#1f2328">Project store <tspan font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="12" fill="#59636e" dx="4">.marrow/</tspan></text>
+<line x1="684" x2="864" y1="58" y2="58" stroke="#d1d9e0"/>
+<text x="684" y="82" font-size="13" fill="#1f2328">SQLite</text>
+<text x="684" y="99" font-size="11.5" fill="#59636e">FTS5, vectors, access grants</text>
+<line x1="684" x2="864" y1="114" y2="114" stroke="#d1d9e0"/>
+<text x="684" y="138" font-size="13" fill="#1f2328">Ledger</text>
+<text x="684" y="155" font-size="11.5" fill="#59636e">append-only, hash-chained</text>
+<line x1="684" x2="864" y1="170" y2="170" stroke="#d1d9e0"/>
+<text x="684" y="194" font-size="13" fill="#1f2328">Markdown</text>
+<text x="684" y="211" font-size="11.5" fill="#59636e">one exported file per memory</text>
+</svg>

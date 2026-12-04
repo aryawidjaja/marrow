@@ -9,7 +9,8 @@ Shared memory and collision-avoidance for parallel Claude Code sessions.
 
 ## Prerequisites
 
-The plugin wires Claude Code up to the `marrow` binaries; it does not contain them.
+The plugin wires Claude Code up to the `marrow` binaries (`marrow`, `marrow-mcp`, and on macOS/Linux
+the `marrowd` messaging daemon, which starts on demand); it does not contain them.
 
 ```bash
 brew install aryawidjaja/marrow/marrow      # macOS / Linux
@@ -29,6 +30,7 @@ automatic coordination stays off.
 | `PostToolUse` hook | Records the edit so other sessions see it, and renews this session's claim |
 | `Stop` hook | Releases claims and saves anything durable from the session |
 | `/marrow:marrow-save` | Save this session's decisions on demand |
+| `/marrow:marrow-enrich on\|off\|status` | Switch LLM-assisted storing (runs `marrow enrich`) |
 
 ## Turning it off
 

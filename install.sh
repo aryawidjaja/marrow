@@ -3,7 +3,7 @@
 #
 #   curl -fsSL marrow.works/install.sh | sh
 #
-# Installs `marrow`, `marrow-mcp`, `marrow-serve`, and `marrow-server` into ~/.local/bin
+# Installs `marrow`, `marrow-mcp`, `marrowd`, `marrow-serve`, and `marrow-server` into ~/.local/bin
 # (override the destination with MARROW_BIN_DIR, or the version with MARROW_VERSION).
 set -eu
 
@@ -18,7 +18,7 @@ case "$os/$arch" in
   Linux/x86_64)  target="x86_64-unknown-linux-gnu" ;;
   *)
     echo "No prebuilt binary for $os/$arch. Install with Rust instead:"
-    echo "  cargo install --git https://github.com/$repo marrow-cli marrow-mcp marrow-web marrow-server"
+    echo "  cargo install --git https://github.com/$repo marrow-cli marrow-mcp marrow-daemon marrow-web marrow-server"
     exit 1 ;;
 esac
 
@@ -26,7 +26,7 @@ tag="${MARROW_VERSION:-$(curl -fsSL "https://api.github.com/repos/$repo/releases
   | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)}"
 if [ -z "$tag" ]; then
   echo "No published release found yet. Try again shortly, or install with Rust:"
-  echo "  cargo install --git https://github.com/$repo marrow-cli marrow-mcp marrow-web marrow-server"
+  echo "  cargo install --git https://github.com/$repo marrow-cli marrow-mcp marrow-daemon marrow-web marrow-server"
   exit 1
 fi
 
@@ -58,12 +58,12 @@ fi
 tar -xzf "$tmp/$asset" -C "$tmp"
 
 mkdir -p "$bindir"
-for b in marrow marrow-mcp marrow-serve marrow-server; do
+for b in marrow marrow-mcp marrowd marrow-serve marrow-server; do
   src="$(find "$tmp" -type f -name "$b" | head -n1)"
   [ -n "$src" ] && install -m 0755 "$src" "$bindir/$b"
 done
 
-echo "Installed marrow, marrow-mcp, marrow-serve, marrow-server to $bindir"
+echo "Installed marrow, marrow-mcp, marrowd, marrow-serve, marrow-server to $bindir"
 case ":$PATH:" in
   *":$bindir:"*) ;;
   *) echo "Add it to your PATH:  export PATH=\"$bindir:\$PATH\"" ;;

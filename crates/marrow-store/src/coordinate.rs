@@ -1,10 +1,9 @@
 //! The coordination plane: a real-time activity stream and advisory work-claims that let many
 //! agent sessions share one brain instead of working blind to each other.
 //!
-//! Everything here rides the append-only episodic ledger — concurrent agents *append* claim,
-//! release, and activity events; active claims are reconstructed by folding the stream. There
-//! are no mutable shared records to contend on, so this is safe for many writers, and every
-//! action lands in the same tamper-evident log (coordination is audit for free).
+//! Live claims sit in an indexed SQLite table (one short transaction per change), so the guard's
+//! check before every edit is a single query. Every claim, renewal, release, and progress event is
+//! also appended to the tamper-evident ledger, so coordination is audited for free.
 
 use std::path::Path;
 
@@ -104,6 +103,31 @@ pub struct Claim {
     /// Lease length in seconds — used to extend the lease when the holder makes progress.
     #[serde(default)]
     pub ttl_secs: i64,
+}
+
+/// How long a released or expired claim row is kept before it is pruned (the ledger keeps the audit).
+const CLAIM_RETENTION_SECS: i64 = 86_400;
+
+fn now_unix() -> i64 {
+    util::to_unix(&util::now_rfc3339()).unwrap_or(0)
+}
+
+/// Insert or refresh a claim row (a renewal updates it in place, keeping its position).
+fn put_claim(conn: &rusqlite::Connection, c: &Claim) -> Result<(), Error> {
+    let data = serde_json::to_string(c).map_err(|e| Error::Parse(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO claims (id, session_id, project_id, expires_unix, released, data)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5)
+         ON CONFLICT(id) DO UPDATE SET expires_unix = excluded.expires_unix, data = excluded.data",
+        rusqlite::params![
+            c.id,
+            c.session_id,
+            c.scope.project_id,
+            util::to_unix(&c.expires_at).unwrap_or(0),
+            data
+        ],
+    )?;
+    Ok(())
 }
 
 /// A warm-start briefing handed to a new session so it doesn't cold-start or re-scan.
@@ -207,12 +231,22 @@ impl Store {
             ttl_secs: ttl,
         };
         let data = serde_json::to_value(&claim).map_err(|e| Error::Parse(e.to_string()))?;
+        let tx = self.conn().unchecked_transaction()?;
+        // Retention: released or long-expired leases are dead weight; the ledger keeps their audit.
+        tx.execute(
+            "DELETE FROM claims WHERE released = 1 OR expires_unix < ?1",
+            [now_unix() - CLAIM_RETENTION_SECS],
+        )?;
+        put_claim(&tx, &claim)?;
+        tx.commit()?;
         self.log_data("claim", actor, &format!("claim: {intent}"), data)?;
         Ok(claim)
     }
 
     /// Release a claim early (otherwise it expires at its TTL).
     pub fn release(&self, claim_id: &str, actor: &str) -> Result<(), Error> {
+        self.conn()
+            .execute("UPDATE claims SET released = 1 WHERE id = ?1", [claim_id])?;
         self.log_data(
             "release",
             actor,
@@ -221,20 +255,33 @@ impl Store {
         )
     }
 
-    /// All claims that are still active: registered, not released, renewed-or-not-expired.
-    ///
-    /// Folds the ledger: a `claim` registers a lease, a `renew` extends its expiry (so active
-    /// work keeps its claim alive), and a `release` drops it. The latest renewal wins.
+    /// All claims that are still active: registered, not released, renewed-or-not-expired. One
+    /// indexed query — the guard calls this before every edit, so it must not read the ledger.
     pub fn active_claims(&self) -> Result<Vec<Claim>, Error> {
+        let mut stmt = self.conn().prepare(
+            "SELECT data FROM claims WHERE released = 0 AND expires_unix > ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([now_unix()], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for data in rows {
+            if let Ok(c) = serde_json::from_str::<Claim>(&data?) {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rebuild the live-claims table from the ledger (once, when an older store is migrated):
+    /// a `claim` registers a lease, a `renew` extends it, a `release` drops it.
+    pub(crate) fn import_claims(&self, history: &[Event]) -> Result<(), Error> {
         use std::collections::{HashMap, HashSet};
-        let now = util::to_unix(&util::now_rfc3339()).unwrap_or(0);
         let mut by_id: HashMap<String, Claim> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
-        let mut renewed: HashMap<String, String> = HashMap::new();
         let mut released: HashSet<String> = HashSet::new();
-        for ev in self.history()? {
-            match ev.kind.as_str() {
-                "claim" => {
+        for ev in history {
+            let claim_id = ev.data.get("claim_id").and_then(|v| v.as_str());
+            match (ev.kind.as_str(), claim_id) {
+                ("claim", _) => {
                     if let Ok(c) = serde_json::from_value::<Claim>(ev.data.clone()) {
                         if !by_id.contains_key(&c.id) {
                             order.push(c.id.clone());
@@ -242,40 +289,30 @@ impl Store {
                         by_id.insert(c.id.clone(), c);
                     }
                 }
-                "renew" => {
-                    if let (Some(id), Some(exp)) = (
-                        ev.data.get("claim_id").and_then(|v| v.as_str()),
-                        ev.data.get("expires_at").and_then(|v| v.as_str()),
-                    ) {
-                        renewed.insert(id.to_string(), exp.to_string());
+                ("renew", Some(id)) => {
+                    let exp = ev.data.get("expires_at").and_then(|v| v.as_str());
+                    if let (Some(c), Some(exp)) = (by_id.get_mut(id), exp) {
+                        if util::to_unix(exp) >= util::to_unix(&c.expires_at) {
+                            c.expires_at = exp.to_string();
+                        }
                     }
                 }
-                "release" => {
-                    if let Some(id) = ev.data.get("claim_id").and_then(|v| v.as_str()) {
-                        released.insert(id.to_string());
-                    }
+                ("release", Some(id)) => {
+                    released.insert(id.to_string());
                 }
                 _ => {}
             }
         }
-        let mut out = Vec::new();
+        let now = now_unix();
+        let tx = self.conn().unchecked_transaction()?;
         for id in order {
-            if released.contains(&id) {
-                continue;
-            }
-            let Some(mut c) = by_id.remove(&id) else {
-                continue;
-            };
-            if let Some(exp) = renewed.get(&id) {
-                if util::to_unix(exp) >= util::to_unix(&c.expires_at) {
-                    c.expires_at = exp.clone();
-                }
-            }
-            if util::to_unix(&c.expires_at).is_some_and(|e| e > now) {
-                out.push(c);
+            let Some(c) = by_id.get(&id) else { continue };
+            if !released.contains(&id) && util::to_unix(&c.expires_at).is_some_and(|e| e > now) {
+                put_claim(&tx, c)?;
             }
         }
-        Ok(out)
+        tx.commit()?;
+        Ok(())
     }
 
     /// Active claims that would collide with `scope` — what an agent checks before starting work.
@@ -316,14 +353,16 @@ impl Store {
             files: files.to_vec(),
             ..Default::default()
         };
-        for c in self.active_claims()? {
+        for mut c in self.active_claims()? {
             if c.session_id == session_id && c.scope.overlaps(&touched) {
                 let ttl = if c.ttl_secs > 0 { c.ttl_secs } else { 900 };
+                c.expires_at = util::rfc3339_after(ttl);
+                put_claim(self.conn(), &c)?;
                 self.log_data(
                     "renew",
                     actor,
                     &format!("renew: {}", c.intent),
-                    serde_json::json!({ "claim_id": c.id, "expires_at": util::rfc3339_after(ttl) }),
+                    serde_json::json!({ "claim_id": c.id, "expires_at": c.expires_at }),
                 )?;
             }
         }
@@ -388,8 +427,13 @@ impl Store {
 
         // Onboarding hint: an empty brain in a repo that already has docs should be seeded, so the
         // first session points the agent at `marrow ingest` instead of starting cold.
-        let suggest_ingest = self.list().map(|r| r.is_empty()).unwrap_or(false)
-            && !knowledge_docs(self.root()).is_empty();
+        let empty = self
+            .conn()
+            .query_row("SELECT NOT EXISTS (SELECT 1 FROM memories)", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .unwrap_or(false);
+        let suggest_ingest = empty && !knowledge_docs(self.root()).is_empty();
         let suggest_consolidate = self.consolidation_due().unwrap_or(false);
 
         Ok(Briefing {
@@ -571,6 +615,7 @@ mod tests {
                 created_at: String::new(),
                 updated_at: String::new(),
                 hmac: None,
+                ..Default::default()
             },
             body: "We use short-lived JWTs for auth sessions.".into(),
         };
@@ -674,6 +719,7 @@ mod tests {
                 created_at: String::new(),
                 updated_at: String::new(),
                 hmac: None,
+                ..Default::default()
             },
             body: "a memory".into(),
         };

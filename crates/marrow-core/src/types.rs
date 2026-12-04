@@ -20,6 +20,9 @@ pub struct Anchor {
 pub struct Verdict {
     /// Whether the memory is stale (the cited code changed or vanished).
     pub stale: bool,
-    /// Where the symbol was relocated to (`"path:line"`), if a cross-file move was detected.
+    /// Where the symbol now lives (`"path:line"`), if it moved to another file or to another
+    /// qualified name. A relocated anchor is not stale, but it should be re-pointed.
     pub relocated_to: Option<String>,
+    /// Qualified name of the symbol at the new location, when it could be identified.
+    pub relocated_symbol: Option<String>,
 }

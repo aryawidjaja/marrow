@@ -1,7 +1,7 @@
 //! marrow-store: the Marrow memory store.
 //!
-//! Markdown files under `<root>/.marrow/memory` are the source of truth; a SQLite/FTS5
-//! index provides structured query and full-text search. Writes are validated against the
+//! SQLite (WAL) is the source of truth for reads; each memory is also exported as markdown under
+//! `<root>/.marrow/memory`, from which `reindex` can rebuild the index. Writes are validated against the
 //! memdocs schemas, optionally HMAC-signed, and persisted atomically. Code anchors are
 //! staleness-checked against live code via marrow-core's S3∧S4 hybrid.
 
@@ -19,7 +19,9 @@ pub mod embed;
 pub mod embed_fastembed;
 #[cfg(feature = "embed-http")]
 pub mod embed_http;
+pub mod handover;
 pub mod hub;
+pub mod identity;
 pub mod index;
 pub mod integrity;
 pub mod provenance;
@@ -28,18 +30,21 @@ pub mod rank;
 pub mod sharing;
 pub mod staleness;
 pub mod store;
+pub mod team;
 pub mod util;
+mod vecindex;
 
 pub use associative::{ConnectedRecall, Neighbor};
 pub use backend::{BackendError, Ctx, MemoryBackend};
 pub use backend_local::LocalBackend;
 pub use channel::Message;
-pub use config::{default_provider, Config, ResponseMode};
+pub use config::{default_provider, Config, EnrichConfig, EnrichMode, ResponseMode};
 pub use consolidate::{
     Cluster, ClusterAction, ConsolidationOutcome, ConsolidationReport, Distiller,
     HeuristicDistiller, Verdict,
 };
 pub use coordinate::{knowledge_docs, Briefing, Claim, ClaimScope};
+pub use handover::{DeparturePlan, DeparturePolicy, PrivatePolicy, TeamPolicy};
 pub use hub::{Hub, HubEvent, HubHit, Project};
 
 /// Whether this binary was built with a real semantic-embedding backend (local `fastembed` or
@@ -54,3 +59,6 @@ pub use query::Query;
 pub use sharing::SharedRemote;
 pub use staleness::StaleHit;
 pub use store::{Error, Store};
+pub use team::{
+    scan_secrets, signature_ok, unverified, Finding, GrantTarget, Nomination, ReadRecord, Viewer,
+};

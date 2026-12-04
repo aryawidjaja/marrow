@@ -56,6 +56,7 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "Could not extract $asset." }
 
   New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+  # No marrowd on Windows yet: agent messages fall back to turn-boundary delivery.
   foreach ($bin in 'marrow', 'marrow-mcp', 'marrow-serve', 'marrow-server') {
     $src = Get-ChildItem -Path $tmp -Recurse -Filter "$bin.exe" | Select-Object -First 1
     if ($src) { Copy-Item $src.FullName (Join-Path $binDir "$bin.exe") -Force }

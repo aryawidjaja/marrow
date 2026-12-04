@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use marrow_episodic::Event;
 use marrow_memdocs::{Memory, Status};
 
 use crate::config::Config;
@@ -42,26 +43,26 @@ pub trait Distiller: Send + Sync {
     fn distill(&self, bodies: &[String]) -> Result<Verdict, String>;
 }
 
-/// A dependency-free distiller: merges near-identical notes (keeping unique lines) and never
-/// claims to resolve a contradiction it can't actually understand. Without an LLM, it dedups.
+/// A dependency-free distiller. It merges only literal duplicates (identical once whitespace and
+/// case are normalised) and keeps the survivor's body verbatim. Anything merely similar — a
+/// paraphrase, or a contradiction, which cosine cannot tell apart — is left alone for review:
+/// concatenating two disagreeing notes would manufacture a memory that asserts both.
 pub struct HeuristicDistiller;
 
 impl Distiller for HeuristicDistiller {
     fn distill(&self, bodies: &[String]) -> Result<Verdict, String> {
-        let mut seen = std::collections::HashSet::new();
-        let mut lines = Vec::new();
-        for body in bodies {
-            for line in body.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-                    lines.push(trimmed.to_string());
-                }
-            }
+        let first = bodies.first().map(|b| normalize(b)).unwrap_or_default();
+        if bodies.iter().all(|b| normalize(b) == first) {
+            return Ok(Verdict {
+                action: ClusterAction::Merge,
+                body: bodies.first().cloned().unwrap_or_default(),
+                rationale: "merged exact duplicates".to_string(),
+            });
         }
         Ok(Verdict {
-            action: ClusterAction::Merge,
-            body: lines.join("\n"),
-            rationale: "merged duplicate notes".to_string(),
+            action: ClusterAction::Keep,
+            body: String::new(),
+            rationale: "similar but not identical; nominated for review".to_string(),
         })
     }
 }
@@ -92,6 +93,8 @@ pub struct ConsolidationReport {
     pub clusters: Vec<Cluster>,
 }
 
+const WRITES_KEY: &str = "writes_since_consolidation";
+
 /// New memories written since the last consolidation that make an automatic cleanup pass worthwhile.
 pub const CONSOLIDATE_THRESHOLD: usize = 20;
 
@@ -118,19 +121,23 @@ impl Store {
     pub fn consolidate_apply(&self, _repo_root: &Path) -> Result<ConsolidationOutcome, Error> {
         let mut outcome = ConsolidationOutcome::default();
 
+        let mut expired = Vec::new();
         for id in self.expired_ids()? {
-            if let Some(mut m) = self.read(&id)? {
+            if let Some(mut m) = self.read_any(&id)? {
                 m.frontmatter.status = Status::Deprecated;
-                self.write(&mut m)?;
-                outcome.deprecated += 1;
+                expired.push(m);
             }
+        }
+        outcome.deprecated = expired.len();
+        if !expired.is_empty() {
+            self.rewrite_batch(&mut expired)?;
         }
 
         for cluster in self.clusters()? {
             match self.resolve_cluster(&cluster)? {
-                ClusterAction::Merge => outcome.merged += cluster.others.len(),
-                ClusterAction::Conflict => outcome.conflicts_resolved += 1,
-                ClusterAction::Keep => {}
+                (ClusterAction::Merge, retired) => outcome.merged += retired,
+                (ClusterAction::Conflict, _) => outcome.conflicts_resolved += 1,
+                (ClusterAction::Keep, _) => {}
             }
         }
 
@@ -138,22 +145,33 @@ impl Store {
             "consolidated: {} deprecated, {} merged, {} conflicts resolved",
             outcome.deprecated, outcome.merged, outcome.conflicts_resolved
         );
+        crate::index::meta_set(self.conn(), WRITES_KEY, "0")?;
         self.log_event("consolidate", "marrow", &summary)?;
         Ok(outcome)
     }
 
-    /// How many memories have been written since the last consolidation pass (folds the ledger:
-    /// each `write` increments, a `consolidate` event resets the count).
+    /// How many memories have been written since the last consolidation pass. A counter kept in
+    /// the index (bumped in each write's transaction, reset by a pass), so the warm-start check that
+    /// calls this never reads the ledger.
     pub fn writes_since_consolidation(&self) -> Result<usize, Error> {
-        let mut count = 0;
-        for ev in self.history()? {
+        Ok(crate::index::meta_get(self.conn(), WRITES_KEY)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
+    }
+
+    /// Seed the counter from the ledger (once, when an older store is migrated): each `write`
+    /// increments, a `consolidate` event resets.
+    pub(crate) fn import_write_counter(&self, history: &[Event]) -> Result<(), Error> {
+        let mut count = 0usize;
+        for ev in history {
             match ev.kind.as_str() {
                 "consolidate" => count = 0,
                 "write" => count += 1,
                 _ => {}
             }
         }
-        Ok(count)
+        crate::index::meta_set(self.conn(), WRITES_KEY, &count.to_string())?;
+        Ok(())
     }
 
     /// True once enough new memories have accumulated to warrant an automatic cleanup pass.
@@ -174,29 +192,17 @@ impl Store {
         }
     }
 
-    /// Ids of active memories whose `expires_at` is in the past.
+    /// Ids of active memories whose `expires_at` or `valid_to` is in the past.
     fn expired_ids(&self) -> Result<Vec<String>, Error> {
-        let now = util::to_unix(&util::now_rfc3339()).unwrap_or(0);
-        let all = self.query(&Query {
-            exclude_expired: false,
-            ..Query::default()
-        })?;
-        Ok(all
-            .into_iter()
-            .filter(|m| {
-                m.frontmatter.status == Status::Active
-                    && m.frontmatter
-                        .decay
-                        .as_ref()
-                        .and_then(|d| d.expires_at.as_deref())
-                        .is_some_and(|e| util::is_expired(e, now))
-            })
-            .map(|m| m.frontmatter.id)
-            .collect())
+        Ok(crate::index::expired_ids(
+            self.conn(),
+            &util::now_rfc3339(),
+        )?)
     }
 
-    /// Group active memories into clusters of related meaning. With an embedder this is by
-    /// cosine similarity; without one it falls back to exact normalized-body matching.
+    /// Group active memories into clusters: literal duplicates always, plus same-topic restatements
+    /// by stored-vector similarity when the store has embeddings. Similar-only clusters are
+    /// nominations; the distiller decides (the default one merges only literal duplicates).
     fn clusters(&self) -> Result<Vec<Cluster>, Error> {
         let memories: Vec<Memory> = self
             .query(&Query {
@@ -207,13 +213,42 @@ impl Store {
             .filter(|m| !m.body.trim().is_empty())
             .collect();
 
-        let groups = match &self.embedder {
-            Some(embedder) => self.semantic_groups(&memories, embedder.as_ref())?,
-            None => exact_groups(&memories),
+        let vectors: Vec<Option<Vec<f32>>> = self.with_vectors(|ix| {
+            memories
+                .iter()
+                .map(|m| ix.get(&m.frontmatter.id).map(<[f32]>::to_vec))
+                .collect()
+        })?;
+        let groups = if vectors.iter().any(Option::is_some) {
+            self.semantic_groups(&memories, &vectors)
+        } else {
+            exact_groups(&memories)
         };
 
+        // Literal duplicates inside a similarity group are clusters of their own (merged first), and
+        // a group with more than one distinct body is a nomination the distiller judges after.
+        let body_of = |id: &String| {
+            memories
+                .iter()
+                .find(|m| &m.frontmatter.id == id)
+                .map(|m| normalize(&m.body))
+                .unwrap_or_default()
+        };
+        let mut expanded: Vec<Vec<String>> = Vec::new();
+        for group in groups.into_iter().filter(|g| g.len() >= 2) {
+            let mut parts: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            for id in &group {
+                parts.entry(body_of(id)).or_default().push(id.clone());
+            }
+            let distinct = parts.len();
+            expanded.extend(parts.into_values().filter(|p| p.len() >= 2));
+            if distinct >= 2 {
+                expanded.push(group);
+            }
+        }
+
         let mut clusters = Vec::new();
-        for group in groups {
+        for group in expanded {
             if group.len() < 2 {
                 continue;
             }
@@ -258,15 +293,14 @@ impl Store {
     fn semantic_groups(
         &self,
         memories: &[Memory],
-        embedder: &dyn crate::embed::Embedder,
-    ) -> Result<Vec<Vec<String>>, Error> {
+        vectors: &[Option<Vec<f32>>],
+    ) -> Vec<Vec<String>> {
         let floor = self.config.consolidation.sim_threshold as f32;
-        let texts: Vec<String> = memories.iter().map(|m| m.body.clone()).collect();
-        let vectors = embedder
-            .embed(&texts)
-            .map_err(|e| Error::Db(e.to_string()))?;
         let n = memories.len();
-        let sim = |i: usize, j: usize| cosine(&vectors[i], &vectors[j]);
+        let sim = |i: usize, j: usize| match (&vectors[i], &vectors[j]) {
+            (Some(a), Some(b)) => cosine(a, b),
+            _ => 0.0,
+        };
 
         // Each memory's closest peer, but only when it clearly stands out from the runner-up.
         let standout: Vec<Option<usize>> = (0..n)
@@ -326,39 +360,53 @@ impl Store {
                 .or_default()
                 .push(m.frontmatter.id.clone());
         }
-        Ok(by_root.into_values().collect())
+        by_root.into_values().collect()
     }
 
     /// Ask the distiller what to do with a cluster and apply it.
-    fn resolve_cluster(&self, cluster: &Cluster) -> Result<ClusterAction, Error> {
-        let Some(mut keep) = self.read(&cluster.keep)? else {
-            return Ok(ClusterAction::Keep);
+    fn resolve_cluster(&self, cluster: &Cluster) -> Result<(ClusterAction, usize), Error> {
+        let Some(mut keep) = self.read_any(&cluster.keep)? else {
+            return Ok((ClusterAction::Keep, 0));
         };
+        if keep.frontmatter.status != Status::Active {
+            return Ok((ClusterAction::Keep, 0));
+        }
+        // Members an earlier cluster in this pass already retired are no longer in play.
+        let mut others = Vec::new();
         let mut bodies = vec![keep.body.clone()];
         for id in &cluster.others {
-            if let Some(m) = self.read(id)? {
+            if let Some(m) = self
+                .read_any(id)?
+                .filter(|m| m.frontmatter.status == Status::Active)
+            {
                 bodies.push(m.body.clone());
+                others.push(m);
             }
+        }
+        if others.is_empty() {
+            return Ok((ClusterAction::Keep, 0));
         }
         let verdict = self.distiller.distill(&bodies).map_err(Error::Db)?;
         if verdict.action == ClusterAction::Keep {
-            return Ok(ClusterAction::Keep);
+            return Ok((ClusterAction::Keep, 0));
         }
 
-        // Retire the others first so a single active memory remains.
-        for id in &cluster.others {
-            if let Some(mut m) = self.read(id)? {
-                m.frontmatter.status = Status::Superseded;
-                self.write(&mut m)?;
+        // Retire the others and update the survivor in ONE transaction, so exactly one active
+        // memory remains even if the process dies mid-pass.
+        let retired = others.len();
+        let mut batch = Vec::new();
+        for mut m in others {
+            let id = m.frontmatter.id.clone();
+            m.frontmatter.status = Status::Superseded;
+            m.frontmatter.superseded_by = Some(cluster.keep.clone());
+            batch.push(m);
+            if !keep.frontmatter.supersedes.contains(&id) {
+                keep.frontmatter.supersedes.push(id);
             }
         }
         keep.body = verdict.body;
-        for id in &cluster.others {
-            if !keep.frontmatter.supersedes.contains(id) {
-                keep.frontmatter.supersedes.push(id.clone());
-            }
-        }
-        self.write(&mut keep)?;
+        batch.push(keep);
+        self.rewrite_batch(&mut batch)?;
 
         if verdict.action == ClusterAction::Conflict {
             let summary = format!(
@@ -367,7 +415,7 @@ impl Store {
             );
             self.log_event("conflict_resolved", "marrow", &summary)?;
         }
-        Ok(verdict.action)
+        Ok((verdict.action, retired))
     }
 }
 
@@ -404,8 +452,22 @@ mod tests {
         let v = HeuristicDistiller
             .distill(&["a\nb".to_string(), "b\nc".to_string()])
             .unwrap();
+        assert_eq!(
+            v.action,
+            ClusterAction::Keep,
+            "different notes are never concatenated"
+        );
+        let v = HeuristicDistiller
+            .distill(&[
+                "The disk is full.".to_string(),
+                "the  disk is FULL.".to_string(),
+            ])
+            .unwrap();
         assert_eq!(v.action, ClusterAction::Merge);
-        assert_eq!(v.body, "a\nb\nc");
+        assert_eq!(
+            v.body, "The disk is full.",
+            "the survivor's body is kept verbatim"
+        );
     }
 
     /// An embedder whose vectors all sit very close together — exactly how a real small model
@@ -447,7 +509,7 @@ mod tests {
     fn consolidation_never_merges_distinct_topics_even_when_embeddings_are_alike() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::init(dir.path()).unwrap();
-        store.embedder = Some(Box::new(HighBaselineEmbedder));
+        store.set_embedder(Box::new(HighBaselineEmbedder));
 
         let distinct = [
             (
@@ -499,7 +561,7 @@ mod tests {
     fn even_identical_vectors_do_not_merge_different_topics() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::init(dir.path()).unwrap();
-        store.embedder = Some(Box::new(IdenticalEmbedder));
+        store.set_embedder(Box::new(IdenticalEmbedder));
         write_fact(
             &store,
             "design-finished",
@@ -518,12 +580,13 @@ mod tests {
         );
     }
 
-    /// The flip side: it must still do its job on genuine duplicates of the SAME topic.
+    /// Same-topic paraphrases are NOMINATED (reported as a cluster) but never auto-merged on cosine:
+    /// "15 min" vs "fifteen minutes" could as easily be "15 min" vs "50 min". Literal duplicates merge.
     #[test]
-    fn consolidation_still_merges_true_duplicates_on_one_topic() {
+    fn similar_same_topic_notes_are_nominated_not_merged() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::init(dir.path()).unwrap();
-        store.embedder = Some(Box::new(HighBaselineEmbedder));
+        store.set_embedder(Box::new(HighBaselineEmbedder));
         write_fact(
             &store,
             "jwt-expiry",
@@ -531,11 +594,13 @@ mod tests {
         );
         write_fact(&store, "jwt-expiry", "Access tokens expire after 15 min.");
 
+        assert_eq!(store.consolidate(dir.path()).unwrap().clusters.len(), 1);
         let outcome = store.consolidate_apply(dir.path()).unwrap();
-        assert_eq!(
-            outcome.merged, 1,
-            "same-topic duplicates should still merge"
-        );
+        assert_eq!(outcome.merged, 0, "cosine alone must never merge");
+
+        write_fact(&store, "jwt-expiry", "access tokens expire after 15  MIN.");
+        let outcome = store.consolidate_apply(dir.path()).unwrap();
+        assert_eq!(outcome.merged, 1, "a literal duplicate still merges");
     }
 
     fn write_fact(store: &Store, topic: &str, body: &str) {
@@ -565,6 +630,7 @@ mod tests {
                 created_at: String::new(),
                 updated_at: String::new(),
                 hmac: None,
+                ..Default::default()
             },
             body: body.into(),
         };

@@ -7,6 +7,8 @@ cd "$(dirname "$0")/.."
 cp integrations/claude-code/hooks/*.sh plugins/marrow/hooks/
 chmod +x plugins/marrow/hooks/*.sh
 cp integrations/claude-code/commands/marrow-save.md plugins/marrow/skills/marrow-save/SKILL.md
+mkdir -p plugins/marrow/skills/marrow-enrich
+cp integrations/claude-code/commands/marrow-enrich.md plugins/marrow/skills/marrow-enrich/SKILL.md
 
 python3 - <<'PY'
 import json

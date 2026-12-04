@@ -9,8 +9,11 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
+pub mod handover;
+pub mod messaging;
 pub mod prompts;
 pub mod remote;
+pub mod team;
 pub mod tools;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -70,7 +73,7 @@ fn handle_prompt_get(id: Option<Value>, params: Option<&Value>) -> Value {
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    match prompts::get(name) {
+    match prompts::get(name, params.and_then(|p| p.get("arguments"))) {
         Some(prompt) => success(id, prompt),
         None => error(id, -32602, &format!("unknown prompt: {name}")),
     }
@@ -142,7 +145,11 @@ mod tests {
                 json!({"kind":"fact","topic":format!("t{i}"),"body":format!("alpha fact number {i}")}),
             );
         }
-        let resp = call(dir.path(), "mem_search", json!({"text":"alpha"}));
+        let resp = call(
+            dir.path(),
+            "mem_search",
+            json!({"text":"alpha","format":"json"}),
+        );
         let text = result_text(&resp);
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         // No caller-supplied limit, yet the payload is capped, not the whole brain.
@@ -333,7 +340,7 @@ mod tests {
             text.contains("issue_token"),
             "warm start must surface the stale memory: {text}"
         );
-        assert!(text.contains("stale_note"));
+        assert!(text.contains("stale (1): cited code CHANGED"), "{text}");
     }
 
     #[test]
@@ -448,6 +455,21 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("mem_write"));
+
+        let text_for = |args: Value| {
+            let req = json!({"jsonrpc":"2.0","id":4,"method":"prompts/get",
+                "params":{"name":"enrich","arguments":args}});
+            let got = handle(dir.path(), &req).unwrap();
+            got["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(names.contains(&"enrich"));
+        assert!(text_for(json!({"mode": "on"})).contains("`marrow enrich on`"));
+        assert!(text_for(json!({})).contains("`marrow enrich status`"));
+        // Anything but the known words is not passed on to a shell.
+        assert!(text_for(json!({"mode": "on; rm -rf ~"})).contains("`marrow enrich status`"));
 
         let missing = handle(
             dir.path(),

@@ -107,6 +107,36 @@ updated_at: 2026-06-06T00:00:00Z\n\
     }
 
     #[test]
+    fn v2_fields_default_when_absent_and_round_trip_when_set() {
+        let mut m = parse(DOC).expect("parse");
+        assert!(m.frontmatter.questions.is_empty() && m.frontmatter.valid_to.is_none());
+        // Absent v2 fields are not written, so old documents re-serialize unchanged.
+        assert!(!to_markdown(&m).contains("aliases"));
+        m.frontmatter.valid_to = Some("2027-01-01T00:00:00Z".into());
+        m.frontmatter.superseded_by = Some("01NEW".into());
+        m.frontmatter.questions = vec!["how do sessions work?".into()];
+        m.frontmatter.aliases = vec!["login".into()];
+        assert_eq!(parse(&to_markdown(&m)).expect("reparse"), m);
+    }
+
+    #[test]
+    fn legacy_docs_are_team_visible_and_visibility_round_trips() {
+        use crate::types::{Grant, Visibility};
+        let mut m = parse(DOC).expect("parse");
+        assert_eq!(m.frontmatter.visibility(), Visibility::Team);
+        assert!(!to_markdown(&m).contains("visibility"));
+        m.frontmatter.owner = Some("ed25519:abcd".into());
+        m.frontmatter.visibility = Some(Visibility::Private);
+        m.frontmatter.grants = vec![Grant {
+            principal: "bob".into(),
+            expires_at: Some("2027-01-01T00:00:00Z".into()),
+        }];
+        let text = to_markdown(&m);
+        assert!(text.contains("visibility: private"), "{text}");
+        assert_eq!(parse(&text).expect("reparse"), m);
+    }
+
+    #[test]
     fn missing_frontmatter_errors() {
         assert_eq!(parse("no fence here"), Err(ParseError::MissingFrontmatter));
     }

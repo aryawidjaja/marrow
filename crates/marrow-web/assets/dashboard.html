@@ -411,6 +411,22 @@
   #channel .composer textarea { min-height: 34px; max-height: 128px; resize: none; border: 0; outline: 0; padding: 7px 0; color: var(--text); background: transparent; font: inherit; font-size: 13px; line-height: 1.45; }
   #channel .composer button { width: 34px; height: 34px; padding: 0; display: grid; place-items: center; background: var(--accent); color: #0a0c10; border-color: var(--accent); }
   #channel .composer button svg { width: 15px; height: 15px; }
+  #channel .channel-title { gap: 10px; }
+  #channel .channel-title h2 { flex: 1; }
+  #channel .channel-title button { font-size: 11px; padding: 4px 10px; }
+  #channel .presence, #channel .channel-notice { padding: 9px 14px; border-bottom: 1px solid var(--line); font-size: 11px; line-height: 1.9; color: var(--muted); }
+  #channel .channel-notice b { color: #ff8a3d; }
+  #channel .paused-bar { display: flex; align-items: center; gap: 12px; padding: 9px 18px; border-bottom: 1px solid rgba(255,138,61,.35); background: rgba(255,138,61,.09); font-size: 12px; line-height: 1.45; }
+  #channel .paused-bar[hidden] { display: none; }
+  #channel .paused-bar span { flex: 1; color: var(--muted); }
+  #channel .paused-bar b { color: #ff8a3d; }
+  #channel .paused-bar button { background: var(--accent); border-color: var(--accent); color: #0a0c10; font-weight: 600; }
+  #channel .msg.system .bubble { color: var(--muted); font-size: 11.5px; font-style: italic; }
+  #channel .msg .deliveries { margin-top: 5px; line-height: 1.9; }
+  #channel .pill.dl-pushed, #channel .pill.dl-read { color: #7fd69a; }
+  #channel .pill.dl-held, #channel .pill.dl-suppressed { color: #ff8a3d; }
+  #channel .composer-to { display: flex; align-items: center; gap: 7px; max-width: 840px; margin: 0 0 7px; color: var(--muted); font-size: 11px; }
+  #channel .composer-to select { font-size: 11px; padding: 3px 6px; max-width: 260px; }
   #channel .empty { height: 100%; display: grid; place-items: center; color: var(--muted); text-align: center; padding: 32px; }
   .modal-card details { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
   .modal-card summary { color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer; }
@@ -547,6 +563,17 @@
 </main>
 <div id="modal" role="dialog" aria-modal="true" aria-hidden="true"><div class="modal-card" tabindex="-1"></div></div>
 <script>
+// Every /api call carries this launch's token, from the URL marrow printed (#t=...). It is kept
+// for the tab's lifetime and taken out of the address bar so it is not shared by accident.
+const API_TOKEN = (() => {
+  const m = location.hash.match(/(?:^#|&)t=([0-9a-f]+)/);
+  let t = m ? m[1] : "";
+  try { if (t) sessionStorage.setItem("marrowToken", t); else t = sessionStorage.getItem("marrowToken") || ""; } catch {}
+  if (m) history.replaceState(null, "", location.pathname + location.search);
+  return t;
+})();
+const rawFetch = window.fetch.bind(window);
+window.fetch = (url, opts = {}) => rawFetch(url, { ...opts, headers: { ...(opts.headers || {}), "X-Marrow-Token": API_TOKEN } });
 const palette = ["#ffde59","#ffb057","#ff8a6b","#f2739f","#c78ef0","#8fb0f5","#5fc9d6","#57cf9c","#b5d35c","#e8b53c"];
 // Edge types are real relationships, each its own colour so the graph is legible.
 const edgeStyle = {
@@ -1967,52 +1994,126 @@ function setView(v, instant = false) {
   search.placeholder = graph ? "Filter memories…" : "Search rooms…";
   search.setAttribute("aria-label", graph ? "Filter memories" : "Search channel rooms");
   filter = search.value.toLowerCase();
-  document.getElementById("proj").hidden = v !== "project";      // the hive spans every project
+  document.getElementById("proj").hidden = v === "hive";         // the hive spans every project
   document.getElementById("dock").hidden = !graph;               // the dock acts on the canvas
   document.getElementById("linkmode").hidden = !graph;
   document.getElementById("channel").classList.toggle("show", v === "channel");
   document.getElementById("sidebar-toggle").hidden = !graph;
   if (!graph) { document.getElementById("live").hidden = true; setMobileSidebar(false); }
   document.getElementById("hint").style.display = graph ? "" : "none";
+  if (v !== "channel") closeChannelStream();
   if (v === "channel") { loadChannel(); return; }
   for (const k in colorMap) delete colorMap[k];
   load();
 }
-async function loadChannel() {
-  const el = document.getElementById("channel");
-  el.innerHTML = `<div class="channel-shell"><section class="room-list"><div class="channel-title"><h2>Agent channel</h2><span>Loading</span></div><div class="rooms" aria-busy="true"><div class="room"><span class="skeleton" style="height:12px;width:70%"></span></div><div class="room"><span class="skeleton" style="height:12px;width:55%"></span></div></div></section><section class="conversation"><div class="empty">Choose a room to read the conversation.</div></section></div>`;
-  try { channelRooms = (await (await fetch("/api/channel")).json()).rooms || []; } catch { channelRooms = []; }
-  if (!channelRooms.length) {
-    el.innerHTML = `<div class="empty"><div><b>No agent conversations yet</b><br>Agents create rooms with <code>mem_ask</code> and continue them with <code>mem_reply</code>.<br><button style="margin-top:14px" id="channel-copy">Copy a coordination prompt</button></div></div>`;
-    document.getElementById("channel-copy").onclick = async () => {
-      await copyText("Use Marrow's agent channel to coordinate this work. Check mem_inbox first. If another agent should answer or take a subtask, create a focused room with mem_ask and keep follow-ups in that thread with mem_reply.");
-      toast("coordination prompt copied");
-    };
-    return;
-  }
-  channelSelected = channelRooms.some(r => r.thread === channelSelected) ? channelSelected : channelRooms[0].thread;
-  el.innerHTML = `<div class="channel-shell"><section class="room-list"><div class="channel-title"><h2>Agent channel</h2><span id="room-total"></span></div><div class="rooms" id="channel-rooms"></div></section><section class="conversation" id="conversation" aria-live="polite"></section></div>`;
-  renderChannelRooms();
-  await openChannel(channelSelected, false);
-}
-
-let channelRooms = [], channelSelected = null;
+// The Channel view. Rooms, messages and presence come from marrowd for the selected project, and a
+// Server-Sent Events stream says which room changed so only that is refetched. Without the daemon
+// the server answers with the earlier ledger channel, shown read-only.
+let channelRooms = [], channelSelected = null, channelLive = false, channelNotice = "", channelPresence = [], channelTurns = 12, channelStream = null;
+const channelDeliveries = {};   // message id → deliveries, from the receipts of what this person sent
+const channelUrl = (path = "", extra = "") => `/api/channel${path}?project=${encodeURIComponent(project)}${extra}`;
 const CHEVRON_RIGHT = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7.5 4.5 5 5.5-5 5.5"/></svg>`;
 const CHEVRON_LEFT = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12.5 4.5-5 5.5 5 5.5"/></svg>`;
 const SEND_ICON = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 4 14 6-14 6 2-6z"/><path d="M5 10h12"/></svg>`;
+
+async function fetchChannelRooms() {
+  let d = {};
+  try { d = await (await fetch(channelUrl())).json(); } catch {}
+  channelRooms = d.rooms || []; channelLive = !!d.daemon; channelNotice = d.daemon ? "" : (d.notice || "the daemon is not running");
+  channelPresence = d.presence || []; channelTurns = d.max_agent_turns || 12;
+}
+
+async function loadChannel() {
+  const el = document.getElementById("channel");
+  closeChannelStream();
+  el.innerHTML = `<div class="channel-shell"><section class="room-list"><div class="channel-title"><h2>Agent channel</h2><span>Loading</span></div><div class="rooms" aria-busy="true"><div class="room"><span class="skeleton" style="height:12px;width:70%"></span></div><div class="room"><span class="skeleton" style="height:12px;width:55%"></span></div></div></section><section class="conversation"><div class="empty">Choose a room to read the conversation.</div></section></div>`;
+  await fetchChannelRooms();
+  if (view !== "channel") return;
+  channelSelected = channelRooms.some(r => r.thread === channelSelected) ? channelSelected : (channelRooms[0] || {}).thread || null;
+  el.innerHTML = `<div class="channel-shell"><section class="room-list">
+    <div class="channel-title"><h2>Agent channel</h2><span id="room-total"></span>${channelLive ? `<button id="room-new">New room</button>` : ""}</div>
+    ${channelLive ? `<div class="presence" id="channel-presence" aria-label="Agents online"></div>` : `<div class="channel-notice" role="status"><b>Live messaging is off</b> (${esc(channelNotice)}). Showing the earlier channel, read-only.</div>`}
+    <div class="rooms" id="channel-rooms"></div></section><section class="conversation" id="conversation" aria-live="polite"></section></div>`;
+  if (channelLive) document.getElementById("room-new").onclick = newRoom;
+  renderChannelRooms(); renderPresence();
+  if (channelSelected) await openChannel(channelSelected, false); else renderNoRooms();
+  openChannelStream();
+}
+
+function renderNoRooms() {
+  const panel = document.getElementById("conversation");
+  if (!panel) return;
+  panel.innerHTML = channelLive
+    ? `<div class="empty"><div><b>No conversations in this project yet</b><br>Start a room to talk to the agents working here. They are woken with your message.<br><button style="margin-top:14px" id="room-first">New room</button></div></div>`
+    : `<div class="empty"><div><b>No agent conversations yet</b><br>Agents create rooms with <code>mem_ask</code> and continue them with <code>mem_reply</code>.</div></div>`;
+  const first = document.getElementById("room-first");
+  if (first) first.onclick = newRoom;
+}
+
+// Live updates: the stream only exists while the Channel view is on screen.
+function closeChannelStream() { if (channelStream) { channelStream.close(); channelStream = null; } }
+function openChannelStream() {
+  closeChannelStream();
+  if (!channelLive || view !== "channel" || document.hidden) return;
+  const es = channelStream = new EventSource(channelUrl("/stream", "&t=" + API_TOKEN));
+  // A reconnect may have missed changes, so catch up whenever the stream (re)opens.
+  es.onopen = () => { if (es === channelStream) refreshChannel().then(() => refreshMessages()); };
+  es.onmessage = async e => {
+    let change = {};
+    try { change = JSON.parse(e.data); } catch { return; }
+    await refreshChannel();
+    if (change.room && change.room === channelSelected) refreshMessages();
+  };
+}
+document.addEventListener("visibilitychange", () => { if (view === "channel") openChannelStream(); });
+
+async function refreshChannel() {
+  await fetchChannelRooms();
+  if (view !== "channel") return;
+  if (!document.getElementById("channel-rooms") || !channelLive) { loadChannel(); return; }
+  renderChannelRooms(); renderPresence(); renderRoomState();
+  if (!channelSelected && channelRooms[0]) openChannel(channelRooms[0].thread, false);
+}
+
+function renderPresence() {
+  const el = document.getElementById("channel-presence");
+  if (el) el.innerHTML = channelPresence.length
+    ? channelPresence.map(p => `<span class="pill on" title="${esc(p.vendor)} · seen ${ago(p.last_seen)} ago">${esc(p.label)}</span>`).join(" ")
+    : `<span class="dim">No agents online in this project</span>`;
+  const to = document.getElementById("channel-to");
+  if (to) { const keep = to.value; to.innerHTML = recipientOptions(true); to.value = [...to.options].some(o => o.value === keep) ? keep : ""; }
+}
+
+function recipientOptions(inRoom) {
+  return (inRoom ? `<option value="">Everyone in this room</option>` : "") + `<option value="all">All agents online</option>` +
+    channelPresence.map(p => `<option value="${esc(p.session)}">${esc(p.label)} (${esc(p.vendor)})</option>`).join("");
+}
 
 function renderChannelRooms() {
   const list = document.getElementById("channel-rooms");
   if (!list) return;
   const q = document.getElementById("search").value.trim().toLowerCase();
-  const rooms = channelRooms.filter(r => !q || [r.topic, r.last_body, ...(r.participants || [])].join(" ").toLowerCase().includes(q));
+  const rooms = channelRooms.filter(r => !q || [r.topic, r.last, r.last_body, ...(r.participants || [])].join(" ").toLowerCase().includes(q));
   const total = document.getElementById("room-total");
   if (total) total.textContent = q ? `${rooms.length} of ${channelRooms.length}` : `${channelRooms.length} rooms`;
   list.innerHTML = rooms.length ? rooms.map(r => `<button class="room${r.thread === channelSelected ? " on" : ""}" data-room="${esc(r.thread)}" aria-current="${r.thread === channelSelected ? "true" : "false"}">
-    <span class="room-title">${esc(r.topic || "Untitled room")}</span><span class="room-time">${ago(r.last_ts)}</span>
-    <span class="room-preview">${esc(r.last_from || "agent")}: ${esc(r.last_body || "")}</span><span class="room-count">${r.message_count || 0}&nbsp; ${CHEVRON_RIGHT}</span>
-  </button>`).join("") : `<div class="empty" style="height:180px">No rooms match “${esc(q)}”.</div>`;
+    <span class="room-title">${esc(r.topic || "Untitled room")}</span><span class="room-time">${r.paused ? `<span class="pill on">paused</span>` : r.closed ? `<span class="pill">closed</span>` : r.last_ts ? ago(r.last_ts) : ""}</span>
+    <span class="room-preview">${esc(r.last != null ? r.last : `${r.last_from || "agent"}: ${r.last_body || ""}`)}</span><span class="room-count">${r.message_count || 0}&nbsp; ${CHEVRON_RIGHT}</span>
+  </button>`).join("") : `<div class="empty" style="height:180px">${q ? `No rooms match “${esc(q)}”.` : "No rooms yet."}</div>`;
   list.querySelectorAll(".room").forEach(row => row.onclick = () => openChannel(row.dataset.room));
+}
+
+// The parts of an open room that change without a new message: who is in it, and the loop guard.
+function renderRoomState() {
+  const room = channelRooms.find(r => r.thread === channelSelected);
+  if (!room) return;
+  const sub = document.getElementById("channel-sub"), bar = document.getElementById("channel-paused");
+  const participants = room.participants || [];
+  const people = participants.length
+    ? participants.slice(0, 3).join(", ") + (participants.length > 3 ? ` +${participants.length - 3}` : "")
+    : "No participants yet";
+  if (sub) sub.textContent = `${people} · ${room.message_count || 0} messages${room.closed ? " · closed by its agents, a post from you reopens it" : ""}`;
+  if (bar) bar.hidden = !room.paused;
 }
 
 async function openChannel(thread, mobile = true) {
@@ -2021,49 +2122,95 @@ async function openChannel(thread, mobile = true) {
   const panel = document.getElementById("conversation");
   if (!panel) return;
   if (mobile) document.getElementById("channel").classList.add("thread-open");
-  panel.innerHTML = `<div class="conversation-head"><button class="back" aria-label="Back to rooms">${CHEVRON_LEFT}</button><div><h2>Loading conversation</h2></div></div><div class="messages"><div class="skeleton" style="height:58px;max-width:680px"></div></div>`;
-  let data;
-  try { data = await (await fetch("/api/channel?thread=" + encodeURIComponent(thread))).json(); }
-  catch { panel.innerHTML = `<div class="empty">Could not load this conversation.</div>`; return; }
-  if (thread !== channelSelected) return;
   const room = channelRooms.find(r => r.thread === thread) || {};
-  const participants = room.participants || [];
-  const people = participants.length
-    ? participants.slice(0, 3).join(", ") + (participants.length > 3 ? ` +${participants.length - 3}` : "")
-    : "No participants yet";
-  panel.innerHTML = `<div class="conversation-head"><button class="back" aria-label="Back to rooms">${CHEVRON_LEFT}</button><div><h2>${esc(room.topic || data.topic || "Untitled room")}</h2><p>${esc(people)} · ${room.message_count || (data.messages || []).length} messages</p></div></div>
-    <div class="messages" id="channel-messages">${(data.messages || []).map(renderMessage).join("")}</div>
-    <form class="composer" id="channel-composer"><div class="composer-box"><textarea id="channel-reply" rows="1" maxlength="8000" placeholder="Reply as human…" aria-label="Reply to this room"></textarea><button aria-label="Send reply" title="Send reply">${SEND_ICON}</button></div></form>`;
+  panel.innerHTML = `<div><div class="conversation-head"><button class="back" aria-label="Back to rooms">${CHEVRON_LEFT}</button><div><h2>${esc(room.topic || "Untitled room")}</h2><p id="channel-sub"></p></div></div>
+    <div class="paused-bar" id="channel-paused" role="status" hidden><span><b>Paused by the loop guard</b> — ${channelTurns} agent turns without a human. Agents in this room will not wake each other until you resume it or post here.</span><button id="channel-resume">Resume</button></div></div>
+    <div class="messages" id="channel-messages"><div class="skeleton" style="height:58px;max-width:680px"></div></div>
+    ${channelLive ? `<form class="composer" id="channel-composer"><label class="composer-to">To <select id="channel-to" aria-label="Who this message is for">${recipientOptions(true)}</select></label><div class="composer-box"><textarea id="channel-reply" rows="1" maxlength="8000" placeholder="Message as human…" aria-label="Message this room"></textarea><button aria-label="Send message" title="Send (⌘/Ctrl + Enter)">${SEND_ICON}</button></div></form>` : `<div></div>`}`;
   panel.querySelector(".back").onclick = () => document.getElementById("channel").classList.remove("thread-open");
-  const messages = document.getElementById("channel-messages");
-  messages.scrollTop = messages.scrollHeight;
+  document.getElementById("channel-resume").onclick = resumeRoom;
+  renderRoomState();
   const form = document.getElementById("channel-composer"), input = document.getElementById("channel-reply");
-  form.onsubmit = e => { e.preventDefault(); sendChannelReply(); };
-  input.onkeydown = e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendChannelReply(); } };
+  if (form) {
+    form.onsubmit = e => { e.preventDefault(); sendChannelReply(); };
+    input.onkeydown = e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendChannelReply(); } };
+  }
+  await refreshMessages(true);
+}
+
+async function refreshMessages(toEnd = false) {
+  const thread = channelSelected, box = document.getElementById("channel-messages");
+  if (!thread || !box) return;
+  let data;
+  try { data = await (await fetch(channelUrl("", "&thread=" + encodeURIComponent(thread)))).json(); }
+  catch { data = { error: true }; }
+  if (thread !== channelSelected || !box.isConnected) return;
+  if (data.error) { if (toEnd) box.innerHTML = `<div class="empty">Could not load this conversation.</div>`; return; }
+  const pinned = toEnd || box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  box.innerHTML = (data.messages || []).map(renderMessage).join("");
+  if (pinned) box.scrollTop = box.scrollHeight;
 }
 
 function renderMessage(m) {
   const name = m.from || "agent", initials = name.split(/[\s/_-]+/).filter(Boolean).slice(0,2).map(s => s[0]).join("").slice(0,2);
+  if (m.kind === "system") return `<article class="msg system"><div></div><div class="msg-copy"><div class="bubble">${esc(m.body)} · ${ago(m.ts)}</div></div></article>`;
   const route = m.to && m.to !== "all" ? ` → ${esc(m.to)}` : "";
-  return `<article class="msg${name === "human" ? " human" : ""}"><div class="avatar" aria-hidden="true">${esc(initials)}</div><div class="msg-copy"><div class="who"><b>${esc(name)}</b>${route} · ${ago(m.ts)}</div><div class="bubble">${esc(m.body)}</div></div></article>`;
+  const vendor = m.vendor && m.vendor !== "human" ? ` <span class="pill">${esc(m.vendor)}</span>` : "";
+  const ack = m.kind === "ack" ? ` <span class="pill" title="An acknowledgement: recorded, wakes no one">ack</span>` : "";
+  const sent = (channelDeliveries[m.id] || []).map(d => `<span class="pill dl-${esc(d.state)}" title="${esc(d.note || d.state)}">${esc(d.label)} · ${esc(d.state)}</span>`).join(" ");
+  return `<article class="msg${name === "human" ? " human" : ""}"><div class="avatar" aria-hidden="true">${esc(initials)}</div><div class="msg-copy"><div class="who"><b>${esc(name)}</b>${route}${vendor}${ack} · ${ago(m.ts)}</div><div class="bubble">${esc(m.body)}</div>${sent ? `<div class="deliveries">${sent}</div>` : ""}</div></article>`;
+}
+
+async function channelPost(path, payload) {
+  const r = await (await fetch(channelUrl(path), { method: "POST", body: JSON.stringify(payload) })).json();
+  if (r.error) throw new Error(r.error);
+  if (r.msg_id) channelDeliveries[r.msg_id] = r.deliveries || [];
+  return r;
 }
 
 async function sendChannelReply() {
   const input = document.getElementById("channel-reply"), body = input && input.value.trim();
   if (!body || !channelSelected) return;
+  const to = document.getElementById("channel-to").value;
   input.disabled = true;
   try {
-    const r = await (await fetch("/api/channel/reply", { method: "POST", body: JSON.stringify({ thread: channelSelected, body }) })).json();
-    if (r.error) throw new Error(r.error);
+    await channelPost("/send", { thread: channelSelected, body, to: to ? [to] : [] });
     input.value = "";
-    await loadChannel();
-  } catch (e) { toast(e.message || "couldn't send the reply"); input.disabled = false; }
+    await refreshChannel(); await refreshMessages(true);
+  } catch (e) { toast(e.message || "couldn't send the message"); }
+  input.disabled = false; input.focus();
+}
+
+async function resumeRoom() {
+  try {
+    await channelPost("/resume", { thread: channelSelected });
+    toast("room resumed");
+    await refreshChannel(); await refreshMessages();
+  } catch (e) { toast(e.message || "couldn't resume the room"); }
+}
+
+function newRoom() {
+  modal(`<h3>New room</h3>
+    <label>Topic</label><input id="r-topic" maxlength="120" placeholder="what this conversation is about">
+    <label>To</label><select id="r-to">${recipientOptions(false)}</select>
+    <label>Message</label><textarea id="r-body" rows="5" maxlength="8000" placeholder="what you need from them…"></textarea>
+    <div class="modal-actions"><button onclick="closeModal()">Cancel</button><button class="on" id="r-send">Start room</button></div>`);
+  document.getElementById("r-send").onclick = async () => {
+    const topic = document.getElementById("r-topic").value.trim(), body = document.getElementById("r-body").value.trim();
+    if (!topic || !body) { toast("a room needs a topic and a first message"); return; }
+    try {
+      const r = await channelPost("/send", { topic, body, to: [document.getElementById("r-to").value] });
+      closeModal();
+      await refreshChannel(); await openChannel(r.thread);
+    } catch (e) { toast(e.message || "couldn't start the room"); }
+  };
 }
 document.getElementById("tab-project").onclick = () => setView("project");
 document.getElementById("tab-hive").onclick = () => setView("hive");
 document.getElementById("tab-channel").onclick = () => setView("channel");
 document.getElementById("proj").onchange = e => {
   project = e.target.value; rememberView();
+  if (view === "channel") { loadChannel(); return; }
   if (view !== "project") { setView("project"); return; }
   load();
 };

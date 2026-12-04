@@ -43,7 +43,16 @@ impl SharedRemote {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&path, toml::to_string_pretty(self).unwrap_or_default())?;
+        // Created owner-only, so the token is never briefly readable by others before the chmod
+        // below (which still tightens a file left over from an older version).
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        std::io::Write::write_all(
+            &mut opts.open(&path)?,
+            toml::to_string_pretty(self).unwrap_or_default().as_bytes(),
+        )?;
         // A sharing token is a credential. Keep it out of Git even in projects that intentionally
         // version other `.marrow` documents, and make the file owner-only on Unix.
         let ignore = root.join(".gitignore");

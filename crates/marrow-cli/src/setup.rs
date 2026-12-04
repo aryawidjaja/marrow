@@ -19,67 +19,44 @@ const DISTILL: &str = include_str!("../../../integrations/claude-code/hooks/marr
 const RELEASE: &str = include_str!("../../../integrations/claude-code/hooks/marrow-release.sh");
 const SETTINGS: &str = include_str!("../../../integrations/claude-code/settings.example.json");
 const MARROW_SAVE: &str = include_str!("../../../integrations/claude-code/commands/marrow-save.md");
+const MARROW_ENRICH: &str =
+    include_str!("../../../integrations/claude-code/commands/marrow-enrich.md");
 
-/// The rules that hold for every agent, whatever it is running in.
+/// The rules that hold for every agent, whatever it is running in. Every session pays for this
+/// block on every turn, so it states each rule once and leaves the detail to the tool schemas.
 const CORE_RULES: &str = "\
-1. Recall before you answer. For any question about how this project works or what was decided, call\n\
-`mem_recall` first. It returns the matches AND the memories connected to them; a neighbour with `hops`\n\
-of 2 or more did not match your words at all, so read it, it is often the thing you did not know to\n\
-ask for.\n\
-2. Save as you go. The moment you reach a durable decision, fact, or gotcha, save it with `mem_write`\n\
-(kind `decision` or `fact`). Call `mem_recall` first so you do not duplicate. Pass `model` with YOUR\n\
-model id: Marrow cannot see which model you are, and knowing that a belief came from a small fast\n\
-model rather than a big careful one is exactly what a human needs when two memories disagree.\n\
-3. File it where it belongs. Every memory lives in an `area` of the project (`auth`, `billing`,\n\
-`infra`). Call `mem_areas` to see which areas already exist and REUSE one instead of inventing a\n\
-near-duplicate. If nothing fits, leave `area` out rather than forcing a wrong one: an unfiled memory\n\
-is still fully searchable, a misfiled one is a lie. Keep `topic` a SHORT LABEL of a few words, never\n\
-a sentence: it is the key the brain groups and de-duplicates by, and the detail belongs in the body.\n\n\
-4. Link what belongs together. Reference related memories as `[[id]]` or `[[topic]]` in the body.\n\
-Recall follows those links outward from whatever matched, so a link is how an old memory stays\n\
-findable long after anyone stops searching for its words. Link generously.\n\n\
-5. Anchor what is about code. If a memory describes how a specific function or type behaves, pass\n\
-`anchor: {file, symbol}` to `mem_write`. Marrow fingerprints that symbol and can flag the memory\n\
-when the referenced code is checked after a change, so the brain warns you instead of confidently\n\
-telling you something stale.\n\n\
-6. Talk to the other agents. If `mem_ask` is in your tools you share a channel with every live\n\
-session on this machine, whatever tool it runs in. `mem_rooms` lists the conversations, `mem_inbox`\n\
-peeks at what was said to you without consuming it, and `mem_reply` answers. After you have processed\n\
-the inbox, acknowledge it explicitly with `mem_inbox(ack=true)`. Open a room with `mem_ask` (always\n\
-give it a `topic`) when another session knows something you do not, or when you are about to change\n\
-something they are working on. Marrow reuses the canonical room for that topic unless you request a\n\
-new thread.\n";
+1. Recall before you answer. Call `mem_recall` for anything about how this project works or what was\n\
+   decided. Results are one line each (`~` marks a linked memory); `mem_read` gives a full body.\n\
+2. Save as you go. `mem_write` each durable decision, fact or gotcha: a short `topic` label, an\n\
+   existing `area` (see `mem_areas`), your `model` id. Recall first; `mem_supersede` what is now wrong.\n\
+3. Link and anchor. Cite related memories as `[[id]]` or `[[topic]]`. For a memory about a function or\n\
+   type, pass `anchor: {file, symbol}` so it is flagged when that code changes.\n\
+4. Other agents. `mem_inbox` shows messages for you, `mem_reply` answers, `mem_ask` opens a room.\n";
 
 /// Guidance for Claude Code, where hooks warm-start the session and manage file claims.
 fn claude_guidance() -> String {
     format!(
         "<!-- marrow:begin (managed by `marrow setup`) -->\n\
 ## Marrow shared memory\n\n\
-This project has a Marrow shared brain over MCP. Hooks load context at session start, help detect\n\
-overlapping local edits, and record activity automatically. Five things are on you:\n\n\
-{CORE_RULES}\n\
-Hive etiquette: you share this brain with other live sessions. Heed the notes about what they are\n\
-doing, and do not edit a file another session has claimed. The hooks claim and release files for you;\n\
-you do not manage claims yourself.\n\
+This project has a shared Marrow brain (the `mem_*` MCP tools). Hooks brief you at session start and\n\
+record your edits. Four things are on you:\n\
+{CORE_RULES}\
+The hooks claim and release files for you; never edit a file another session has claimed.\n\
 <!-- marrow:end -->\n"
     )
 }
 
-/// Guidance for agents without Marrow's hooks (Codex, Cursor, anything else over MCP). Nothing
-/// warm-starts them, so rule zero is "call `mem_bootstrap` yourself" — the Claude Code text would
+/// Guidance for agents Marrow does not brief at session start (Codex, whose hooks only register
+/// the session and deliver messages; Cursor; anything else over MCP). Nothing warm-starts them, so
+/// it opens with "call `mem_bootstrap` yourself" — the Claude Code text would
 /// promise a briefing that never arrives.
 fn agents_guidance() -> String {
     format!(
         "<!-- marrow:begin (managed by `marrow setup`) -->\n\
 ## Marrow shared memory\n\n\
-This project has a Marrow shared brain, and you reach it through the `mem_*` MCP tools. Nothing runs\n\
-automatically for you here, so the loop is yours to drive:\n\n\
-0. Start warm. At the START of a task, call `mem_bootstrap` with your goal. It hands you the\n\
-project's areas, what other sessions are doing, and the memories relevant to your goal. Do this\n\
-BEFORE re-scanning the codebase — that is the whole point of the shared brain.\n\
-{CORE_RULES}\n\
-You share this brain with other sessions, so what you write outlives you: another agent, in another\n\
-tool, on another day, starts from what you saved.\n\
+This project has a shared Marrow brain (the `mem_*` MCP tools). Nothing runs automatically here: call\n\
+`mem_bootstrap` with your goal at the START of a task, before re-scanning the code. Then:\n\
+{CORE_RULES}\
 <!-- marrow:end -->\n"
     )
 }
@@ -244,6 +221,78 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Claude Code's user-level config directory: `$CLAUDE_CONFIG_DIR` when set, else `~/.claude`.
+fn claude_home() -> Option<PathBuf> {
+    claude_home_from(std::env::var_os("CLAUDE_CONFIG_DIR"), home_dir())
+}
+
+fn claude_home_from(
+    config_dir: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    config_dir
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".claude")))
+}
+
+/// The user-level directory and how to print it: `~/.claude` unless the user moved it.
+fn global_base() -> Result<(PathBuf, String), String> {
+    let base = claude_home().ok_or("could not determine home directory for --global")?;
+    let label = if std::env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|d| !d.is_empty()) {
+        base.to_string_lossy().into_owned()
+    } else {
+        "~/.claude".to_string()
+    };
+    Ok((base, label))
+}
+
+fn read_settings(claude_dir: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).ok()?).ok()
+}
+
+/// Does this `.claude` directory's settings.json register Marrow's hooks?
+fn has_marrow_hooks(claude_dir: &Path) -> bool {
+    read_settings(claude_dir)
+        .and_then(|s| s.get("hooks")?.as_object().cloned())
+        .is_some_and(|events| {
+            events
+                .values()
+                .filter_map(|groups| groups.as_array())
+                .flatten()
+                .any(is_marrow_group)
+        })
+}
+
+/// Is the Marrow plugin enabled here (`"enabledPlugins": {"marrow@…": true}`)? The plugin ships
+/// its own hooks and MCP server, so anything setup registers on top of it runs twice.
+fn plugin_enabled(claude_dir: &Path) -> bool {
+    read_settings(claude_dir)
+        .and_then(|s| s.get("enabledPlugins")?.as_object().cloned())
+        .is_some_and(|plugins| {
+            plugins
+                .iter()
+                .any(|(name, on)| name.starts_with("marrow@") && on.as_bool() == Some(true))
+        })
+}
+
+/// Take Marrow's hook groups out of this directory's settings.json, leaving everything else.
+/// Returns whether anything was removed.
+fn drop_marrow_hooks(claude_dir: &Path) -> bool {
+    let settings = claude_dir.join("settings.json");
+    let Some(stripped) = fs::read_to_string(&settings)
+        .ok()
+        .and_then(|existing| strip_hooks_from(&existing))
+    else {
+        return false;
+    };
+    if stripped.trim() == "{}" {
+        fs::remove_file(&settings).is_ok()
+    } else {
+        fs::write(&settings, stripped).is_ok()
+    }
+}
+
 /// Merge Marrow's hook groups into an existing `settings.json`, preserving the user's other hooks
 /// and config. Idempotent — re-running drops any prior Marrow hook groups before re-adding, so the
 /// hooks never pile up. Returns `None` if either side isn't a JSON object we can merge.
@@ -294,11 +343,9 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
 
     // Where Claude Code config lives, and which CLAUDE.md gets the guidance block.
     let (base, claude_md, init_root, label) = if global {
-        let base = home_dir()
-            .ok_or("could not determine home directory for --global")?
-            .join(".claude");
+        let (base, label) = global_base()?;
         let claude_md = base.join("CLAUDE.md");
-        (base, claude_md, None, "~/.claude".to_string())
+        (base, claude_md, None, label)
     } else {
         (
             root.join(".claude"),
@@ -317,6 +364,24 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         "$CLAUDE_PROJECT_DIR/.claude/hooks".to_string()
     };
 
+    // Every hook must run exactly once per event, or the briefing is injected twice and every edit
+    // is recorded twice. Claude Code runs user, project and plugin hooks together, so register
+    // them at one level only: the plugin if it is enabled, else the global install, else here.
+    let project_dir = root.join(".claude");
+    let user_dir = claude_home();
+    let plugin = plugin_enabled(&project_dir) || user_dir.as_deref().is_some_and(plugin_enabled);
+    let hooks_elsewhere = if plugin {
+        Some("the Marrow plugin")
+    } else if !global
+        && user_dir
+            .as_deref()
+            .is_some_and(|d| d != project_dir && has_marrow_hooks(d))
+    {
+        Some("your global setup")
+    } else {
+        None
+    };
+
     install(
         &base,
         &claude_md,
@@ -324,9 +389,25 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         &bin_dir,
         &label,
         &settings_hook_dir,
+        hooks_elsewhere,
         out,
     )?;
-    register_mcp(&bin_dir, out);
+    if global && base != project_dir && drop_marrow_hooks(&project_dir) {
+        writeln!(
+            out,
+            "  settings    -> removed this project's own Marrow hooks from .claude/settings.json (the global ones cover it)"
+        )
+        .ok();
+    }
+    if plugin {
+        writeln!(
+            out,
+            "  mcp         -> provided by the Marrow plugin; not registered again"
+        )
+        .ok();
+    } else {
+        register_mcp(&bin_dir, out);
+    }
 
     // Codex reads neither `.claude/` nor CLAUDE.md, so it needs its own MCP registration and its
     // own guidance in AGENTS.md.
@@ -341,6 +422,7 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         };
         let codex_label = if global { "~/.codex" } else { ".codex" };
         register_codex_mcp(&bin_dir, &codex_dir, codex_label, out)?;
+        crate::codex_hooks::install(&codex_dir, &bin_dir, codex_label, out)?;
         write_agents_md(root, out)?;
     }
 
@@ -363,14 +445,17 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
     if codex {
         writeln!(
             out,
-            "\n  Codex is wired too. Restart it to pick up the tools. Codex has no hooks, so its\n  \
-             AGENTS.md tells it to call mem_bootstrap itself at the start of a task.\n\n  \
-             To let Claude Code and Codex TALK to each other, register this project in the hive:\n    \
-             marrow hub register --name <project>\n  \
-             That turns on the shared channel (mem_ask / mem_rooms / mem_inbox / mem_reply), and both agents\n  \
-             land in the same inbox whichever tool they run in."
+            "\n  Codex is wired too. Restart it to pick up the tools, and approve Marrow's two hooks\n  \
+             once with /hooks: SessionStart registers the session so other agents can reach it,\n  \
+             UserPromptSubmit delivers messages that could not be pushed. Nothing briefs Codex at\n  \
+             session start, so its AGENTS.md tells it to call mem_bootstrap itself.\n\n  \
+             Claude Code and Codex sessions in this project can message each other with\n  \
+             mem_ask / mem_rooms / mem_inbox / mem_reply. `marrow who` lists who is live."
         )
         .ok();
+    }
+    if let Some(warning) = marrowd_missing() {
+        writeln!(out, "\n  {warning}").ok();
     }
     if Command::new("jq")
         .arg("--version")
@@ -425,6 +510,9 @@ fn write_agents_md(root: &Path, out: &mut impl Write) -> Result<(), String> {
 
 /// Install the file-based pieces (hooks, settings, slash command, guidance) under `base`. Pure
 /// filesystem work, so it's unit-testable without shelling out to the `claude` CLI.
+/// `hooks_elsewhere` names whatever already runs the hooks (the plugin, a global install); when it
+/// is set the hook groups are kept out of this level's settings.json so each hook runs once.
+#[allow(clippy::too_many_arguments)]
 fn install(
     base: &Path,
     claude_md: &Path,
@@ -432,6 +520,7 @@ fn install(
     bin_dir: &str,
     label: &str,
     settings_hook_dir: &str,
+    hooks_elsewhere: Option<&str>,
     out: &mut impl Write,
 ) -> Result<(), String> {
     // 1) Make sure a project store exists (global setup has no single project; stores auto-create).
@@ -466,40 +555,31 @@ fn install(
     //    The hook path is project-relative for project setup, absolute for --global.
     let settings_src = hook_settings(settings_hook_dir);
     let settings = base.join("settings.json");
-    match fs::read_to_string(&settings) {
-        Ok(existing) => match merge_hooks_into(&existing, &settings_src) {
-            Some(merged) => {
-                fs::write(&settings, merged).map_err(|e| e.to_string())?;
-                writeln!(
-                    out,
-                    "  settings    -> merged Marrow hooks into {label}/settings.json"
-                )
-                .ok();
-            }
-            None => {
-                // Existing file isn't valid JSON we can merge — leave it untouched, drop a sidecar.
-                fs::write(base.join("settings.marrow.json"), &settings_src)
-                    .map_err(|e| e.to_string())?;
-                writeln!(
-                    out,
-                    "  settings    -> couldn't parse {label}/settings.json; wrote settings.marrow.json (merge its \"hooks\" block manually)"
-                )
-                .ok();
-            }
-        },
-        Err(_) => {
-            fs::write(&settings, &settings_src).map_err(|e| e.to_string())?;
-            writeln!(out, "  settings    -> {label}/settings.json").ok();
-        }
+    if let Some(owner) = hooks_elsewhere {
+        // Registered at another level already: adding them here would run each hook twice.
+        drop_marrow_hooks(base);
+        writeln!(
+            out,
+            "  settings    -> hooks already run from {owner}; not registered again in {label}/settings.json"
+        )
+        .ok();
+    } else {
+        wire_hooks(base, &settings, &settings_src, label, out)?;
     }
 
-    // 4) Drop the /marrow-save slash command.
+    // 4) Drop the /marrow-save and /marrow-enrich slash commands.
     let commands_dir = base.join("commands");
     fs::create_dir_all(&commands_dir).map_err(|e| e.to_string())?;
     fs::write(commands_dir.join("marrow-save.md"), MARROW_SAVE).map_err(|e| e.to_string())?;
+    fs::write(commands_dir.join("marrow-enrich.md"), MARROW_ENRICH).map_err(|e| e.to_string())?;
     writeln!(
         out,
         "  command     -> {label}/commands/marrow-save.md (/marrow-save)"
+    )
+    .ok();
+    writeln!(
+        out,
+        "  command     -> {label}/commands/marrow-enrich.md (/marrow-enrich on|off|status)"
     )
     .ok();
 
@@ -530,6 +610,43 @@ fn install(
     //    been upgraded since (and nudge a refresh).
     let _ = fs::write(base.join(".marrow-version"), env!("CARGO_PKG_VERSION"));
 
+    Ok(())
+}
+
+/// Register the hooks in `settings.json`, merging into an existing file rather than clobbering it.
+fn wire_hooks(
+    base: &Path,
+    settings: &Path,
+    settings_src: &str,
+    label: &str,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    match fs::read_to_string(settings) {
+        Ok(existing) => match merge_hooks_into(&existing, settings_src) {
+            Some(merged) => {
+                fs::write(settings, merged).map_err(|e| e.to_string())?;
+                writeln!(
+                    out,
+                    "  settings    -> merged Marrow hooks into {label}/settings.json"
+                )
+                .ok();
+            }
+            None => {
+                // Existing file isn't valid JSON we can merge — leave it untouched, drop a sidecar.
+                fs::write(base.join("settings.marrow.json"), settings_src)
+                    .map_err(|e| e.to_string())?;
+                writeln!(
+                    out,
+                    "  settings    -> couldn't parse {label}/settings.json; wrote settings.marrow.json (merge its \"hooks\" block manually)"
+                )
+                .ok();
+            }
+        },
+        Err(_) => {
+            fs::write(settings, settings_src).map_err(|e| e.to_string())?;
+            writeln!(out, "  settings    -> {label}/settings.json").ok();
+        }
+    }
     Ok(())
 }
 
@@ -679,6 +796,7 @@ fn seed_store(root: &Path, out: &mut impl Write) {
                 created_at: String::new(),
                 updated_at: String::new(),
                 hmac: None,
+                ..Default::default()
             },
             body: seed.body.clone(),
         };
@@ -703,11 +821,9 @@ pub fn uninstall(
     out: &mut impl Write,
 ) -> Result<(), String> {
     let (base, claude_md, label) = if global {
-        let base = home_dir()
-            .ok_or("could not determine home directory for --global")?
-            .join(".claude");
+        let (base, label) = global_base()?;
         let claude_md = base.join("CLAUDE.md");
-        (base, claude_md, "~/.claude".to_string())
+        (base, claude_md, label)
     } else {
         (
             root.join(".claude"),
@@ -766,6 +882,7 @@ pub fn uninstall(
     let _ = fs::remove_file(base.join("settings.marrow.json"));
 
     let command_gone = fs::remove_file(base.join("commands/marrow-save.md")).is_ok();
+    let _ = fs::remove_file(base.join("commands/marrow-enrich.md"));
     let _ = fs::remove_dir(base.join("commands"));
     report(out, "command", command_gone, "/marrow-save");
     let _ = fs::remove_file(base.join(".marrow-version"));
@@ -791,7 +908,13 @@ pub fn uninstall(
     }
 
     let mut mcp_removed = false;
-    for scope in ["local", "project", "user"] {
+    // Unit tests call this function directly and must never unregister the developer's own server.
+    let scopes: &[&str] = if cfg!(test) {
+        &[]
+    } else {
+        &["local", "project", "user"]
+    };
+    for scope in scopes {
         let mut command = Command::new("claude");
         command.args(["mcp", "remove", "marrow", "-s", scope]);
         if let Ok(Some(status)) =
@@ -808,6 +931,7 @@ pub fn uninstall(
         Some(root.join(".codex"))
     };
     let mut codex_removed = false;
+    let mut codex_hooks_removed = false;
     if let Some(dir) = codex_dir {
         let config = dir.join("config.toml");
         if let Ok(existing) = fs::read_to_string(&config) {
@@ -820,8 +944,10 @@ pub fn uninstall(
                 codex_removed = true;
             }
         }
+        codex_hooks_removed = crate::codex_hooks::uninstall(&dir)?;
     }
     report(out, "codex mcp", codex_removed, "[mcp_servers.marrow]");
+    report(out, "codex hooks", codex_hooks_removed, "hooks.json");
 
     for dir in [
         base.join("commands"),
@@ -1021,6 +1147,27 @@ fn command_status_with_timeout(
     }
 }
 
+/// `marrowd` (agent messaging) ships next to `marrow` and `marrow-mcp`, which start it on demand.
+/// A warning when this install has `marrow-mcp` but no daemon beside it; `None` when all is well
+/// (or on Windows, where there is no daemon yet).
+pub fn marrowd_missing() -> Option<String> {
+    cfg!(unix)
+        .then(current_bin_dir)
+        .and_then(|dir| marrowd_missing_in(Path::new(&dir)))
+}
+
+fn marrowd_missing_in(bin_dir: &Path) -> Option<String> {
+    if !bin_dir.join("marrow-mcp").is_file() || bin_dir.join("marrowd").is_file() {
+        return None;
+    }
+    Some(format!(
+        "marrowd is missing from {} (marrow-mcp is there). Agents cannot wake each other\n  \
+         without it; messages wait for the recipient's next turn. Run `marrow upgrade`, or\n  \
+         reinstall so that marrowd sits next to marrow-mcp.",
+        bin_dir.display()
+    ))
+}
+
 const REPO_URL: &str = "https://github.com/aryawidjaja/marrow";
 
 /// Decide how marrow was installed, so `marrow upgrade` runs the right updater.
@@ -1071,7 +1218,14 @@ pub fn upgrade(out: &mut impl Write) -> Result<(), String> {
                 args.push("--features");
                 args.push("embed-fastembed");
             }
-            Command::new("cargo").args(&args).status()
+            let installed = Command::new("cargo").args(&args).status();
+            // The daemon installs on its own: it has no embedding feature to pass.
+            match installed {
+                Ok(s) if s.success() && cfg!(unix) => Command::new("cargo")
+                    .args(["install", "--git", REPO_URL, "marrow-daemon", "--force"])
+                    .status(),
+                other => other,
+            }
         }
         "curl" => Command::new("sh")
             .args([
@@ -1088,6 +1242,12 @@ pub fn upgrade(out: &mut impl Write) -> Result<(), String> {
         _ => return Err("the upgrade command failed (see output above)".to_string()),
     }
 
+    // The old daemon is still the one running; the new binaries start the new one on demand.
+    let _ = Command::new("marrow")
+        .args(["daemon", "stop"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     writeln!(out, "\nRefreshing hooks and MCP...").ok();
     let _ = Command::new("marrow").args(["setup", "--global"]).status();
     writeln!(
@@ -1125,6 +1285,7 @@ mod tests {
             "",
             ".claude",
             "$CLAUDE_PROJECT_DIR/.claude/hooks",
+            None,
             &mut out,
         )
         .unwrap();
@@ -1158,6 +1319,7 @@ mod tests {
             "",
             ".claude",
             "$CLAUDE_PROJECT_DIR/.claude/hooks",
+            None,
             &mut out,
         )
         .unwrap();
@@ -1194,6 +1356,7 @@ mod tests {
             "",
             ".claude",
             "$CLAUDE_PROJECT_DIR/.claude/hooks",
+            None,
             &mut out,
         )
         .unwrap();
@@ -1265,6 +1428,7 @@ mod tests {
             "",
             ".claude",
             "$CLAUDE_PROJECT_DIR/.claude/hooks",
+            None,
             &mut out,
         )
         .unwrap();
@@ -1293,6 +1457,7 @@ mod tests {
             "",
             ".claude",
             "$CLAUDE_PROJECT_DIR/.claude/hooks",
+            None,
             &mut out,
         )
         .unwrap();
@@ -1343,6 +1508,7 @@ mod tests {
             "",
             ".claude",
             "$CLAUDE_PROJECT_DIR/.claude/hooks",
+            None,
             &mut out,
         )
         .unwrap();
@@ -1401,8 +1567,8 @@ mod tests {
 
     #[test]
     fn codex_guidance_tells_the_agent_to_warm_start_itself() {
-        // Codex has no hooks. Handing it the Claude Code text would promise a briefing that never
-        // arrives, and the agent would never call mem_bootstrap.
+        // Codex's hooks register the session and deliver messages; none of them briefs it. Handing
+        // it the Claude Code text would promise a briefing that never arrives, and the agent would never call mem_bootstrap.
         let codex = agents_guidance();
         assert!(
             codex.contains("mem_bootstrap"),
@@ -1412,6 +1578,17 @@ mod tests {
         assert!(claude_guidance().contains("The hooks claim and release files for you"));
         // Both must point at the shared channel, or the two agents can't reach each other.
         assert!(codex.contains("mem_inbox") && claude_guidance().contains("mem_inbox"));
+    }
+
+    #[test]
+    fn a_daemon_missing_next_to_marrow_mcp_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(marrowd_missing_in(dir.path()).is_none(), "not an install");
+        fs::write(dir.path().join("marrow-mcp"), "").unwrap();
+        let warning = marrowd_missing_in(dir.path()).expect("mcp without daemon");
+        assert!(warning.contains("marrowd is missing"), "{warning}");
+        fs::write(dir.path().join("marrowd"), "").unwrap();
+        assert!(marrowd_missing_in(dir.path()).is_none());
     }
 
     #[test]
@@ -1450,6 +1627,83 @@ mod tests {
     }
 
     #[test]
+    fn global_setup_honours_claude_config_dir() {
+        let home = Some(PathBuf::from("/home/u"));
+        assert_eq!(
+            claude_home_from(Some("/elsewhere/claude".into()), home.clone()),
+            Some(PathBuf::from("/elsewhere/claude"))
+        );
+        // Unset or empty falls back to ~/.claude.
+        let fallback = Some(PathBuf::from("/home/u/.claude"));
+        assert_eq!(claude_home_from(None, home.clone()), fallback);
+        assert_eq!(claude_home_from(Some("".into()), home), fallback);
+    }
+
+    #[test]
+    fn hooks_are_registered_at_one_level_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj/.claude");
+        let global = dir.path().join("home/.claude");
+        let claude_md = dir.path().join("proj/CLAUDE.md");
+        let project_hooks = "$CLAUDE_PROJECT_DIR/.claude/hooks";
+        let mut out = Vec::new();
+        let mut setup = |base: &Path, hook_dir: &str, elsewhere: Option<&str>| {
+            install(
+                base, &claude_md, None, "", ".claude", hook_dir, elsewhere, &mut out,
+            )
+            .unwrap();
+        };
+
+        // A project wired on its own, with a hook of the user's next to Marrow's.
+        setup(&project, project_hooks, None);
+        let mine = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"my-own-hook"}]}]}}"#;
+        let merged = merge_hooks_into(
+            mine,
+            &fs::read_to_string(project.join("settings.json")).unwrap(),
+        );
+        fs::write(project.join("settings.json"), merged.unwrap()).unwrap();
+        assert!(has_marrow_hooks(&project));
+
+        // Going global takes the project's copies out, and leaves the user's own hook alone.
+        setup(&global, &global.join("hooks").to_string_lossy(), None);
+        assert!(has_marrow_hooks(&global));
+        assert!(drop_marrow_hooks(&project));
+        assert!(!has_marrow_hooks(&project));
+        let left = fs::read_to_string(project.join("settings.json")).unwrap();
+        assert!(left.contains("my-own-hook"), "{left}");
+
+        // A later project setup sees the global hooks and does not add a second set.
+        setup(&project, project_hooks, Some("your global setup"));
+        assert!(!has_marrow_hooks(&project));
+        assert!(project.join("commands/marrow-save.md").exists());
+
+        // The plugin carries its own hooks: with it enabled, setup strips what it wired before.
+        fs::write(
+            global.join("settings.json"),
+            r#"{"enabledPlugins":{"marrow@marrow":true,"other@x":true}}"#,
+        )
+        .unwrap();
+        assert!(plugin_enabled(&global) && !has_marrow_hooks(&global));
+        fs::write(
+            global.join("settings.json"),
+            r#"{"enabledPlugins":{"marrow@marrow":false}}"#,
+        )
+        .unwrap();
+        assert!(!plugin_enabled(&global) && !plugin_enabled(&project));
+    }
+
+    #[test]
+    fn guidance_blocks_stay_short() {
+        for block in [claude_guidance(), agents_guidance()] {
+            assert!(block.lines().count() <= 15, "{block}");
+            assert!(block.lines().all(|l| l.chars().count() <= 110), "{block}");
+            assert!(block.contains("Recall before you answer") && block.contains("Save as you go"));
+        }
+        assert!(claude_guidance().contains("Four things") && CORE_RULES.contains("4. "));
+        assert!(!CORE_RULES.contains("5. "));
+    }
+
+    #[test]
     fn install_global_points_settings_at_absolute_hook_path() {
         // Mimics --global: base is a ~/.claude-like dir with no project store. The settings must
         // point at the absolute global hooks, NOT $CLAUDE_PROJECT_DIR (which would only resolve in
@@ -1467,6 +1721,7 @@ mod tests {
             "",
             "~/.claude",
             &hook_dir,
+            None,
             &mut out,
         )
         .unwrap();

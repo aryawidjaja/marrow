@@ -34,6 +34,28 @@ pub trait Embedder: Send + Sync {
         v.pop()
             .ok_or_else(|| EmbedError::Shape("no vector returned".into()))
     }
+
+    /// Embed a search query. Models trained with asymmetric prefixes (E5: `query:`) override this.
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+        self.embed_one(text)
+    }
+
+    /// Embed stored documents. Models trained with asymmetric prefixes (E5: `passage:`) override this.
+    fn embed_passages(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.embed(texts)
+    }
+
+    /// Names the vector space: model plus text conventions. Vectors from different spaces do not
+    /// compare, so a change here marks every stored vector as needing re-embedding.
+    fn space(&self) -> String {
+        format!("custom:{}", self.dim())
+    }
+
+    /// Cosine below which a semantic-only hit is noise for this model (the similarity floor).
+    /// Configurable per store via `embedding.min_similarity`.
+    fn min_similarity(&self) -> f32 {
+        0.0
+    }
 }
 
 /// Cosine similarity. Returns 0.0 for mismatched-length or zero vectors.
@@ -113,6 +135,10 @@ impl Embedder for HashEmbedder {
 
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
         Ok(texts.iter().map(|t| self.embed_text(t)).collect())
+    }
+
+    fn space(&self) -> String {
+        format!("hash:{}", self.dim)
     }
 }
 

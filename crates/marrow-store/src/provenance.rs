@@ -44,7 +44,7 @@ impl Store {
 
         let mut supersedes = Vec::new();
         for sid in &memory.frontmatter.supersedes {
-            match self.read(sid)? {
+            match self.read_visible(sid)? {
                 Some(m) => supersedes.push(memory_ref(&m)),
                 None => supersedes.push(missing_ref(sid)),
             }
@@ -55,17 +55,20 @@ impl Store {
             if row.id == id {
                 continue;
             }
-            if let Some(other) = self.read(&row.id)? {
+            if let Some(other) = self.read_visible(&row.id)? {
                 if other.frontmatter.supersedes.iter().any(|s| s == id) {
                     superseded_by.push(memory_ref(&other));
                 }
             }
         }
 
+        // A retrieval event carries the query text of whoever ran it, so only the store owner sees
+        // those; anyone else gets the events that name this memory directly.
+        let store_owner = self.viewer().is_none_or(|v| v.is_owner_of_store);
         let events = self
             .history()?
             .into_iter()
-            .filter(|e| touches(e, id))
+            .filter(|e| touches(e, id) && (store_owner || e.kind != "retrieve"))
             .collect();
 
         Ok(Some(ProvenanceTrail {

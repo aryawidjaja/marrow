@@ -17,6 +17,20 @@ pub fn rfc3339_after(secs: i64) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
+/// Re-format an RFC3339 timestamp in UTC with a fixed nine-digit fraction
+/// (`2024-03-15T12:00:00.000000000Z`), so any two such times compare correctly as strings
+/// (plain RFC3339 drops a zero fraction and sorts `12:00:00Z` after `12:00:00.1Z`). `None` if it
+/// does not parse.
+pub fn normalize_rfc3339(ts: &str) -> Option<String> {
+    OffsetDateTime::parse(ts.trim(), &Rfc3339)
+        .ok()?
+        .to_offset(time::UtcOffset::UTC)
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+        ))
+        .ok()
+}
+
 /// Parse an RFC3339 timestamp to a unix second count.
 pub fn to_unix(ts: &str) -> Option<i64> {
     OffsetDateTime::parse(ts, &Rfc3339)
@@ -40,6 +54,35 @@ pub fn parse_duration_secs(s: &str) -> Option<i64> {
     Some(n * mult)
 }
 
+/// Whole days between `ts` (RFC3339) and `now_unix`, or `None` if `ts` does not parse. Recall
+/// results carry this so an agent can discount an old memory.
+pub fn age_days(ts: &str, now_unix: i64) -> Option<i64> {
+    to_unix(ts).map(|t| (now_unix - t).max(0) / 86_400)
+}
+
+/// How a recalled memory should be read: `active`, `superseded`, `deprecated`, or `expired`
+/// (its `expires_at` or `valid_to` has passed). Code-anchor staleness is reported separately.
+pub fn status_label(memory: &marrow_memdocs::Memory, now_unix: i64) -> &'static str {
+    use marrow_memdocs::Status;
+    let fm = &memory.frontmatter;
+    match fm.status {
+        Status::Superseded => "superseded",
+        Status::Deprecated => "deprecated",
+        Status::Active => {
+            let expiry = fm.decay.as_ref().and_then(|d| d.expires_at.as_deref());
+            if [expiry, fm.valid_to.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|t| is_expired(t, now_unix))
+            {
+                "expired"
+            } else {
+                "active"
+            }
+        }
+    }
+}
+
 /// True if `expires_at` (RFC3339) is in the past relative to `now_unix`.
 pub fn is_expired(expires_at: &str, now_unix: i64) -> bool {
     to_unix(expires_at).is_some_and(|e| e < now_unix)
@@ -55,6 +98,18 @@ mod tests {
         assert_eq!(parse_duration_secs("12h"), Some(43_200));
         assert_eq!(parse_duration_secs("2w"), Some(1_209_600));
         assert_eq!(parse_duration_secs("nope"), None);
+    }
+
+    #[test]
+    fn age_and_status_label() {
+        let now = to_unix("2026-06-06T00:00:00Z").unwrap();
+        assert_eq!(age_days("2026-06-01T00:00:00Z", now), Some(5));
+        let mut m = marrow_memdocs::Memory::default();
+        assert_eq!(status_label(&m, now), "active");
+        m.frontmatter.valid_to = Some("2026-01-01T00:00:00Z".into());
+        assert_eq!(status_label(&m, now), "expired");
+        m.frontmatter.status = marrow_memdocs::Status::Superseded;
+        assert_eq!(status_label(&m, now), "superseded");
     }
 
     #[test]

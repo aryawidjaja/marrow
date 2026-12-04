@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 511" width="880" height="511" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img" aria-label="Horizontal bar chart of BEAM-100K accuracy, highest first: past.dev (as published) 92.1% (self-reported); past.dev (re-judged) 91.4%; Marrow, cheap-LLM mode 90.6%; Marrow, no-LLM mode 89.5%; Mastra Observational Memory 83.3% (self-reported); Exabase M-1 76.9% (self-reported); Hindsight 73.4% (self-reported); Honcho 63.0% (self-reported); BEAM paper, best baseline 35.8% (self-reported). Reference line: no memory, 51.1%.">
+<title>Horizontal bar chart of BEAM-100K accuracy, highest first: past.dev (as published) 92.1% (self-reported); past.dev (re-judged) 91.4%; Marrow, cheap-LLM mode 90.6%; Marrow, no-LLM mode 89.5%; Mastra Observational Memory 83.3% (self-reported); Exabase M-1 76.9% (self-reported); Hindsight 73.4% (self-reported); Honcho 63.0% (self-reported); BEAM paper, best baseline 35.8% (self-reported). Reference line: no memory, 51.1%.</title>
+<defs><pattern id="sr-dark" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="#8b949e" fill-opacity=".12"/><rect width="1.6" height="5" fill="#8b949e" fill-opacity=".75"/></pattern></defs>
+<text x="0" y="18" font-size="14" font-weight="600" fill="#f0f6fc">BEAM-100K accuracy<tspan font-weight="400" fill="#9198a1" dx="8">share of questions answered correctly, %</tspan></text>
+<text x="550.4" y="48" font-size="11" fill="#9198a1" text-anchor="middle">no memory, 51.1%</text>
+<g><title>past.dev (as published): 92.1% (self-reported)</title>
+<text x="0" y="74" font-size="14" fill="#f0f6fc">past.dev (as published)</text>
+<text x="0" y="89" font-size="11.5" fill="#9198a1">self-reported</text>
+<path d="M300 69H747.2A4 4 0 0 1 751.2 73V79A4 4 0 0 1 747.2 83H300Z" fill="url(#sr-dark)" stroke="#8b949e" stroke-width="1"/>
+<text x="759.2" y="80.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" fill="#9198a1">92.1</text>
+</g>
+<g><title>past.dev (re-judged): 91.4% (measured here, its answers re-judged)</title>
+<text x="0" y="114" font-size="14" fill="#f0f6fc">past.dev (re-judged)</text>
+<text x="0" y="129" font-size="11.5" fill="#9198a1">measured here, its answers re-judged</text>
+<path d="M300 109H743.9A4 4 0 0 1 747.9 113V119A4 4 0 0 1 743.9 123H300Z" fill="#8b949e"/>
+<text x="755.9" y="120.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" fill="#f0f6fc">91.4</text>
+</g>
+<g><title>Marrow, cheap-LLM mode: 90.6% (~$0.05/conversation with Claude Haiku 5.5)</title>
+<text x="0" y="154" font-size="14" font-weight="600" fill="#f0f6fc">Marrow, cheap-LLM mode</text>
+<text x="0" y="169" font-size="11.5" fill="#9198a1">~$0.05/conversation with Claude Haiku 5.5</text>
+<path d="M300 149H739.9A4 4 0 0 1 743.9 153V159A4 4 0 0 1 739.9 163H300Z" fill="#e5485f"/>
+<text x="751.9" y="160.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" font-weight="600" fill="#f0f6fc">90.6</text>
+</g>
+<g><title>Marrow, no-LLM mode: 89.5% (0 model tokens to store)</title>
+<text x="0" y="194" font-size="14" font-weight="600" fill="#f0f6fc">Marrow, no-LLM mode</text>
+<text x="0" y="209" font-size="11.5" fill="#9198a1">0 model tokens to store</text>
+<path d="M300 189H734.5A4 4 0 0 1 738.5 193V199A4 4 0 0 1 734.5 203H300Z" fill="#e5485f"/>
+<text x="746.5" y="200.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" font-weight="600" fill="#f0f6fc">89.5</text>
+</g>
+<g><title>Mastra Observational Memory: 83.3% (self-reported)</title>
+<text x="0" y="234" font-size="14" fill="#f0f6fc">Mastra Observational Memory</text>
+<text x="0" y="249" font-size="11.5" fill="#9198a1">self-reported</text>
+<path d="M300 229H704.2A4 4 0 0 1 708.2 233V239A4 4 0 0 1 704.2 243H300Z" fill="url(#sr-dark)" stroke="#8b949e" stroke-width="1"/>
+<text x="716.2" y="240.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" fill="#9198a1">83.3</text>
+</g>
+<g><title>Exabase M-1: 76.9% (self-reported)</title>
+<text x="0" y="274" font-size="14" fill="#f0f6fc">Exabase M-1</text>
+<text x="0" y="289" font-size="11.5" fill="#9198a1">self-reported</text>
+<path d="M300 269H672.8A4 4 0 0 1 676.8 273V279A4 4 0 0 1 672.8 283H300Z" fill="url(#sr-dark)" stroke="#8b949e" stroke-width="1"/>
+<text x="684.8" y="280.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" fill="#9198a1">76.9</text>
+</g>
+<g><title>Hindsight: 73.4% (self-reported)</title>
+<text x="0" y="314" font-size="14" fill="#f0f6fc">Hindsight</text>
+<text x="0" y="329" font-size="11.5" fill="#9198a1">self-reported</text>
+<path d="M300 309H655.7A4 4 0 0 1 659.7 313V319A4 4 0 0 1 655.7 323H300Z" fill="url(#sr-dark)" stroke="#8b949e" stroke-width="1"/>
+<text x="667.7" y="320.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" fill="#9198a1">73.4</text>
+</g>
+<g><title>Honcho: 63.0% (self-reported)</title>
+<text x="0" y="354" font-size="14" fill="#f0f6fc">Honcho</text>
+<text x="0" y="369" font-size="11.5" fill="#9198a1">self-reported</text>
+<path d="M300 349H604.7A4 4 0 0 1 608.7 353V359A4 4 0 0 1 604.7 363H300Z" fill="url(#sr-dark)" stroke="#8b949e" stroke-width="1"/>
+<text x="616.7" y="360.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" fill="#9198a1">63.0</text>
+</g>
+<g><title>BEAM paper, best baseline: 35.8% (self-reported · LIGHT, Llama-4-Maverick)</title>
+<text x="0" y="394" font-size="14" fill="#f0f6fc">BEAM paper, best baseline</text>
+<text x="0" y="409" font-size="11.5" fill="#9198a1">self-reported · LIGHT, Llama-4-Maverick</text>
+<path d="M300 389H471.4A4 4 0 0 1 475.4 393V399A4 4 0 0 1 471.4 403H300Z" fill="url(#sr-dark)" stroke="#8b949e" stroke-width="1"/>
+<text x="483.4" y="400.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" fill="#9198a1">35.8</text>
+</g>
+<line x1="550.4" x2="550.4" y1="52" y2="416" stroke="#9198a1" stroke-dasharray="3 3"/>
+<line x1="300" x2="300" y1="56" y2="416" stroke="#9198a1"/>
+<line x1="300" x2="300" y1="416" y2="420" stroke="#9198a1"/>
+<text x="300" y="433" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="11" fill="#9198a1" text-anchor="middle">0</text>
+<line x1="422.5" x2="422.5" y1="416" y2="420" stroke="#9198a1"/>
+<text x="422.5" y="433" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="11" fill="#9198a1" text-anchor="middle">25</text>
+<line x1="545" x2="545" y1="416" y2="420" stroke="#9198a1"/>
+<text x="545" y="433" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="11" fill="#9198a1" text-anchor="middle">50</text>
+<line x1="667.5" x2="667.5" y1="416" y2="420" stroke="#9198a1"/>
+<text x="667.5" y="433" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="11" fill="#9198a1" text-anchor="middle">75</text>
+<line x1="790" x2="790" y1="416" y2="420" stroke="#9198a1"/>
+<text x="790" y="433" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="11" fill="#9198a1" text-anchor="middle">100</text>
+<rect x="0" y="450" width="9" height="11" fill="#e5485f"/><rect x="11" y="450" width="9" height="11" fill="#8b949e"/>
+<text x="28" y="460" font-size="11.5" fill="#9198a1">Measured on one harness, 400 questions, same answer model and judge (gpt-5.6-luna).</text>
+<rect x="0.5" y="469" width="19" height="11" fill="url(#sr-dark)" stroke="#8b949e"/>
+<text x="28" y="479" font-size="11.5" fill="#9198a1">Self-reported by each system&#x27;s authors, with their own models and judges. Not directly comparable.</text>
+<line x1="10" x2="10" y1="488" y2="499" stroke="#9198a1" stroke-dasharray="3 3"/>
+<text x="28" y="498" font-size="11.5" fill="#9198a1">No memory: the same answer prompt with nothing retrieved (160 of 400 questions).</text>
+</svg>
