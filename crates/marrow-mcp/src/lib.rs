@@ -61,6 +61,7 @@ fn handle_call(root: &Path, id: Option<Value>, params: Option<&Value>) -> Value 
         .and_then(|p| p.get("arguments"))
         .cloned()
         .unwrap_or_else(|| json!({}));
+    tools::remember_caller(params.and_then(|p| p.get("_meta")));
     let result = match tools::dispatch(root, name, &args) {
         Ok(text) => tool_result(&text, false),
         Err(text) => tool_result(&text, true),

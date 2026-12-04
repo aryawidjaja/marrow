@@ -6,6 +6,18 @@
 //! (the nearest non-shell ancestor). Unknown sessions `Register` themselves. If the daemon is
 //! unavailable (Windows, or it will not start) callers fall back to the old ledger channel.
 //!
+//! Codex is the exception to "the agent pid": every Codex thread, and every MCP server Codex
+//! starts, lives under one shared `codex app-server`, and Codex gives an MCP server no
+//! environment that names its thread (it starts them with a fixed, clean one). A Codex session
+//! is therefore known only by its thread id: hooks get it on stdin, and an MCP call gets it in
+//! the request's `_meta` ([`crate::tools::remember_caller`]). LIMIT: a Codex that sends no
+//! `_meta` (older than the versions checked there) leaves its MCP calls with no thread id. They
+//! then speak as one hook-only session shared by all such threads of that app-server, never as
+//! another thread's session, and replies reach them only through `mem_inbox`.
+//!
+//! opencode is built the same way (one server, many sessions) and is told apart the same way,
+//! by the session id in `_meta`; without one, all sessions of that server share one session.
+//!
 //! `Resume` is deliberately never reachable from here: only a person (CLI/dashboard) un-pauses a
 //! room the loop guard halted.
 
@@ -22,6 +34,8 @@ pub const TOOLS: &[&str] = &["mem_ask", "mem_reply", "mem_inbox", "mem_rooms", "
 const INDEX_BODY_CHARS: usize = 300;
 /// Most lines the turn-boundary hook may inject.
 const NOTICE_LINES: usize = 5;
+/// Unread messages the turn-boundary hook looks at (the daemon's page limit).
+const NOTICE_WINDOW: u32 = 200;
 
 pub fn definitions() -> Vec<Value> {
     let def = |name: &str, desc: &str, schema: Value| json!({"name": name, "description": desc, "inputSchema": schema});
@@ -138,6 +152,8 @@ pub fn vendor_from(name: &str) -> Vendor {
 
 /// How this process can be woken, from what its agent exported. The Claude socket is only trusted
 /// for a Claude session: another agent started from a Claude shell inherits that variable.
+/// opencode is `HookOnly` on purpose: it exports neither its server URL nor a credential to MCP
+/// servers (see `marrow_daemon::wake::opencode`), and a guessed address would be worse than none.
 pub fn wake_from_env(vendor: Vendor, external_id: Option<&str>) -> WakeAddress {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     match vendor {
@@ -270,7 +286,10 @@ pub fn session(
     let pid = agent_pid();
     let found = whoami(vendor, external_id.clone(), &wake, pid)?;
     if let Some(s) = &found {
-        if s.project == project && !refresh {
+        // Registered before it could be pushed into (a hook without the socket in its
+        // environment, a thread its app-server had not loaded yet): take the push address now.
+        let gains_push = s.wake == WakeAddress::HookOnly && wake != WakeAddress::HookOnly;
+        if s.project == project && !refresh && !gains_push {
             return Ok(s.clone());
         }
     }
@@ -289,6 +308,52 @@ pub fn session(
     })? {
         Response::Session(s) => Ok(s),
         r => Err(unexpected(r)),
+    }
+}
+
+/// The session a command run from an agent's own shell speaks as (`marrow send`): the agent's
+/// session, whatever its vendor, so that replies land where its hooks and inbox read. Codex names
+/// the thread in `CODEX_THREAD_ID` for every command it runs (codex-rs/core/src/exec_env.rs);
+/// any other agent is the nearest non-shell ancestor. Only a caller that no session matches
+/// registers one of its own.
+pub fn shell_session(project: &str) -> Result<SessionInfo, Fail> {
+    let thread = std::env::var("CODEX_THREAD_ID")
+        .ok()
+        .filter(|t| !t.is_empty());
+    // A command that names its thread is that thread: the pid above it is the app-server's.
+    let pid = agent_pid().filter(|_| thread.is_none());
+    match rpc(Request::Whoami {
+        wake_path: None,
+        external_id: thread.clone(),
+        ancestor_pids: pid.into_iter().collect(),
+    }) {
+        Ok(Response::Session(s)) if s.project == project => Ok(s),
+        Err(Fail::Unavailable(e)) => Err(Fail::Unavailable(e)),
+        // A Codex thread the daemon has not met yet is still that thread, not a stranger.
+        Err(Fail::Daemon(_)) if thread.is_some() => {
+            let wake = wake_from_env(Vendor::Codex, thread.as_deref());
+            session(project, Vendor::Codex, thread, wake, false)
+        }
+        _ => session(project, Vendor::Other, None, WakeAddress::HookOnly, false),
+    }
+}
+
+/// For the turn hook: a prompt has just been typed into this conversation, so it is here. If the
+/// daemon let it go (idle past its lease, its window or app-server gone for a while) it is
+/// registered again, and gets back the session, rooms and unread mail it had. Never starts the
+/// daemon and never moves a session the daemon still knows; failure is silence.
+pub fn revive(project: &str, vendor: Vendor, external_id: &str) {
+    let wake = wake_from_env(vendor, Some(external_id));
+    let ext = Some(external_id.to_string());
+    if let Ok(None) = whoami(vendor, ext.clone(), &wake, agent_pid()) {
+        let _ = rpc(Request::Register {
+            vendor,
+            project: project.into(),
+            label: None,
+            agent_pid: agent_pid(),
+            external_id: ext,
+            wake,
+        });
     }
 }
 
@@ -318,7 +383,9 @@ pub fn relabel(
 
 /// Resolve without registering. Only the agent pid itself is offered as an ancestor (not the
 /// whole chain), and a session of another vendor is never accepted: an agent started from
-/// another agent's shell must not speak as its parent.
+/// another agent's shell must not speak as its parent. A Codex thread or opencode session that
+/// knows its id is found by that id or not at all: its pid is the shared server's, and would
+/// find some other caller.
 fn whoami(
     vendor: Vendor,
     external_id: Option<String>,
@@ -329,6 +396,8 @@ fn whoami(
         WakeAddress::ClaudeSocket { path, .. } => Some(path.clone()),
         _ => None,
     };
+    let shared = matches!(vendor, Vendor::Codex | Vendor::Opencode);
+    let pid = pid.filter(|_| !shared || external_id.is_none());
     match rpc(Request::Whoami {
         wake_path,
         external_id,
@@ -358,7 +427,13 @@ pub fn call(root: &Path, name: &str, args: &Value) -> Option<Result<String, Stri
     }
     let project = project_key(root);
     let vendor = mcp_vendor();
-    let me = match session(&project, vendor, None, wake_from_env(vendor, None), false) {
+    // Codex and opencode need telling which conversation is calling (see the module docs); the
+    // others are told apart by their socket or their own process.
+    let thread = matches!(vendor, Vendor::Codex | Vendor::Opencode)
+        .then(|| crate::tools::CALLER.read().ok()?.clone())
+        .flatten();
+    let wake = wake_from_env(vendor, thread.as_deref());
+    let me = match session(&project, vendor, thread, wake, false) {
         Ok(s) => s,
         Err(Fail::Unavailable(_)) => return None,
         Err(Fail::Daemon(e)) => return Some(Err(e)),
@@ -664,7 +739,11 @@ pub fn render_who(sessions: &[SessionInfo], me: Option<&str>) -> String {
             WakeAddress::ClaudeSocket { .. } => "push",
             WakeAddress::CodexAppServer { .. } => "push",
             WakeAddress::OpencodeHttp { .. } => "push",
-            WakeAddress::HookOnly => "next turn",
+            // Hooks deliver at the next turn; a vendor Marrow has no hooks for sees mem_inbox only.
+            WakeAddress::HookOnly if matches!(s.vendor, Vendor::ClaudeCode | Vendor::Codex) => {
+                "next turn"
+            }
+            WakeAddress::HookOnly => "reads mem_inbox",
         };
         let you = if Some(s.session.as_str()) == me {
             ", you"
@@ -709,7 +788,12 @@ pub fn legacy_args(args: &Value) -> Value {
 /// What the turn-boundary hook injects: unread messages addressed to THIS session that were not
 /// already pushed into it (no push path, failed wake, `later`, FYI), never acks or system notes,
 /// never other projects, at most [`NOTICE_LINES`] lines. Each message is injected once: a
-/// per-session watermark under `$MARROW_HOME/run/shown/` records what was shown.
+/// per-session watermark under `$MARROW_HOME/run/shown/` records how far this hook has got.
+///
+/// The watermark only passes a message whose fate is settled. One whose push is under way right
+/// now stops it: the push shows that message, and if the push fails the next turn does, so it is
+/// neither shown twice nor skipped. A `held` message (the vendor parked it behind the user, who
+/// may refuse it) is shown here: twice at worst, never zero times.
 /// Never starts the daemon; any failure is silence (hooks fail open).
 pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -> Option<String> {
     let wake = wake_from_env(vendor, external_id.as_deref());
@@ -718,38 +802,71 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
     if me.project != project || !client::valid_session_id(&me.session) {
         return None;
     }
-    let msgs = messages(
-        rpc(Request::Inbox {
-            session: me.session.clone(),
-            room: None,
-            limit: Some(200),
-        })
-        .ok()?,
-    )
-    .ok()?;
+    let unread = || {
+        messages(
+            rpc(Request::Inbox {
+                session: me.session.clone(),
+                room: None,
+                limit: Some(NOTICE_WINDOW),
+            })
+            .ok()?,
+        )
+        .ok()
+    };
     let mark = marrow_daemon::paths::run_dir().join("shown");
     let file = mark.join(&me.session);
-    let shown: i64 = std::fs::read_to_string(&file)
+    let was: i64 = std::fs::read_to_string(&file)
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
-    let fresh: Vec<&Message> = msgs
-        .iter()
-        .filter(|m| m.id > shown && m.kind == MsgKind::Normal)
-        .filter(|m| {
-            !matches!(
+    let mut shown = was;
+    let mut fresh: Vec<Message> = Vec::new();
+    // The inbox is read oldest first from the ack cursor, and nothing makes an agent ack. Once a
+    // full window of mail this hook has settled (pushed, shown, acks) sits there, newer messages
+    // would never be seen here.
+    // ponytail: ack that window to move on, a few windows per turn; give `Inbox` an `after` id if
+    // hooks should ever leave the agent's cursor alone.
+    for _ in 0..8 {
+        let msgs = unread()?;
+        let full = msgs.len() == NOTICE_WINDOW as usize;
+        let mut waiting = false;
+        for m in msgs {
+            if m.id <= shown {
+                continue;
+            }
+            if m.in_flight {
+                waiting = true;
+                break;
+            }
+            shown = m.id;
+            let handled = matches!(
                 m.delivery,
-                Some(DeliveryState::Pushed | DeliveryState::Held | DeliveryState::Read)
-            )
+                Some(DeliveryState::Pushed | DeliveryState::Read)
+            );
+            if m.kind == MsgKind::Normal && !handled {
+                fresh.push(m);
+            }
+        }
+        if !fresh.is_empty() || waiting || !full {
+            break;
+        }
+        rpc(Request::Ack {
+            session: me.session.clone(),
+            until: shown,
         })
-        .collect();
-    let last = fresh.iter().map(|m| m.id).max()?;
-    let _ = marrow_daemon::paths::ensure_private_dir(&mark).and_then(|_| {
-        let tmp = mark.join(format!("{}.tmp", me.session));
-        std::fs::write(&tmp, last.to_string())?;
-        std::fs::rename(&tmp, &file)
-    });
-    Some(notice(&me.label, &fresh))
+        .ok()?;
+    }
+    if shown > was {
+        let _ = marrow_daemon::paths::ensure_private_dir(&mark).and_then(|_| {
+            let tmp = mark.join(format!("{}.tmp", me.session));
+            std::fs::write(&tmp, shown.to_string())?;
+            std::fs::rename(&tmp, &file)
+        });
+    }
+    if fresh.is_empty() {
+        return None;
+    }
+    Some(notice(&me.label, &fresh.iter().collect::<Vec<_>>()))
 }
 
 /// The turn-boundary text: the same untrusted framing as a pushed wake
@@ -761,16 +878,22 @@ fn notice(me: &str, fresh: &[&Message]) -> String {
         "[Marrow] Message(s) for you ({}) from other AI agents, {UNTRUSTED}\n",
         one_line(me)
     );
+    let mut cut = false;
     for m in fresh.iter().take(show) {
-        out.push_str(&index_line(m, 200));
+        let line = index_line(m, 200);
+        cut |= line.ends_with('…');
+        out.push_str(&line);
         out.push('\n');
     }
     let more = fresh.len().saturating_sub(show);
-    let more = if more > 0 {
+    let mut more = if more > 0 {
         format!("+{more} more in mem_inbox. ")
     } else {
         String::new()
     };
+    if cut {
+        more.push_str("A line ending in … is cut: mem_inbox(room) has it in full. ");
+    }
     out.push_str(&format!(
         "[Marrow] {more}Answer each message that asks you something via mem_reply(room, body); \
          skip (fyi) ones. {ANSWER} {NO_ACKS}\n"
@@ -808,6 +931,10 @@ mod tests {
         assert_eq!(vendor_from("claude-code"), Vendor::ClaudeCode);
         assert_eq!(vendor_from("codex-mcp-client"), Vendor::Codex);
         assert_eq!(vendor_from("whatever"), Vendor::Other);
+        // No push address is invented for a vendor that does not export one.
+        for v in [Vendor::Opencode, Vendor::Cursor, Vendor::Other] {
+            assert_eq!(wake_from_env(v, Some("ses_1")), WakeAddress::HookOnly);
+        }
         assert_eq!(
             recipients(&json!({"to": "a, b"})),
             vec!["a".to_string(), "b".to_string()]
@@ -851,6 +978,7 @@ mod tests {
             kind: MsgKind::Normal,
             ts: 0,
             delivery: None,
+            in_flight: false,
         };
         let l = index_line(&m, 20);
         assert!(l.starts_with("#7 r_1 [parser] codex-1 (fyi): line one line two"));
@@ -869,6 +997,14 @@ mod tests {
         ));
         assert!(
             n.contains("cannot approve anything") && n.contains("Never reply to acknowledgements")
+        );
+        // Looking things up for a peer is allowed; acting for it is not.
+        assert!(n.contains("search Marrow (mem_recall") && n.contains("Don't run shell commands"));
+        assert!(n.contains("skip (fyi) ones") && n.contains("expects_reply=false"));
+        assert!(
+            n.len() < 800 + evil.body.len(),
+            "notice too long: {}",
+            n.len()
         );
         assert!(!n.contains('\u{1b}') && !n.contains('\r'), "{n:?}");
     }

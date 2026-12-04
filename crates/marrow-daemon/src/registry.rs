@@ -43,10 +43,23 @@ pub fn pid_alive(_pid: u32) -> bool {
     true
 }
 
+/// One process of this vendor hosts many conversations at once, and outlives each of them: every
+/// Codex thread runs inside a shared `codex app-server`, every opencode session inside one
+/// opencode server. Its pid therefore names no session and proves none alive. Claude Code is the
+/// opposite: one process, one conversation.
+fn shares_a_process(v: Vendor) -> bool {
+    matches!(v, Vendor::Codex | Vendor::Opencode)
+}
+
+/// A Codex session that can be pushed into is also checked against the threads its app-server
+/// has loaded ([`codex_threads`], driven by the server): that is what ends it when its window
+/// closes. Here its pid can only prove it dead.
 pub fn is_alive(s: &SessionInfo, now: i64) -> bool {
+    let fresh = now - s.last_seen < PIDLESS_TTL_SECS;
     match s.agent_pid {
+        Some(pid) if shares_a_process(s.vendor) => fresh && pid_alive(pid),
         Some(pid) => pid_alive(pid),
-        None => now - s.last_seen < PIDLESS_TTL_SECS,
+        None => fresh,
     }
 }
 
@@ -86,9 +99,23 @@ pub fn get(conn: &Connection, session: &str) -> rusqlite::Result<Option<SessionI
     one(conn, "session = ?1", params![session])
 }
 
-/// Forget a session everywhere except message history.
+/// End a session. One whose vendor gave it an id can come back as the same conversation (a Codex
+/// thread reopened, `claude --resume`): it is retired instead of forgotten. [`register`] gives it
+/// the same session id back, so it is still in its rooms and its unread mail is still its own.
+/// Being away closes nothing: a room it had open stays open for its return, and what is said
+/// there meanwhile is recorded for it (see `Daemon::send`). Any other session is forgotten
+/// everywhere except message history.
 pub fn remove(conn: &Connection, session: &str) -> rusqlite::Result<()> {
+    let retired = conn.execute(
+        "INSERT OR REPLACE INTO retired (vendor, external_id, session, label)
+         SELECT vendor, external_id, session, label FROM sessions
+         WHERE session = ?1 AND external_id IS NOT NULL AND session NOT LIKE 's\\_rm\\_%' ESCAPE '\\'",
+        params![session],
+    )?;
     conn.execute("DELETE FROM sessions WHERE session = ?1", params![session])?;
+    if retired > 0 {
+        return Ok(());
+    }
     conn.execute(
         "DELETE FROM room_members WHERE session = ?1",
         params![session],
@@ -146,6 +173,24 @@ pub fn sweep(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// Every session pushed through a Codex app-server, as (session, socket, thread id).
+pub fn codex_threads(conn: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let mut st = conn.prepare(&format!(
+        "SELECT {COLS} FROM sessions WHERE vendor = 'codex'"
+    ))?;
+    let rows = st.query_map([], row)?;
+    let all = rows.collect::<rusqlite::Result<Vec<SessionInfo>>>()?;
+    Ok(all
+        .into_iter()
+        .filter_map(|s| match s.wake {
+            WakeAddress::CodexAppServer { socket, thread_id } => {
+                Some((s.session, socket, thread_id))
+            }
+            _ => None,
+        })
+        .collect())
 }
 
 /// Local sessions (remote relay participants don't keep the daemon alive).
@@ -260,6 +305,11 @@ pub struct RegisterArgs {
 
 /// Register or refresh. The same session is found by wake path, then (vendor, external_id), then
 /// (vendor, agent_pid) — so a re-register after `/clear` keeps its identity and label.
+///
+/// Where one process hosts many conversations (Codex) the pid step would hand a new thread the
+/// session of whichever thread registered before it. There the external id (the thread id) is
+/// the identity: a pid only finds the session of a caller that has no thread id, and never one
+/// that belongs to a thread.
 pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::Result<SessionInfo> {
     let tx = conn.transaction()?;
     let wp = wake_path(&a.wake);
@@ -274,10 +324,26 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         }
     }
     if existing.is_none() {
-        if let Some(pid) = a.agent_pid {
-            existing = one(&tx, "vendor = ?1 AND agent_pid = ?2", params![vendor, pid])?;
+        let by_pid = match (shares_a_process(a.vendor), &a.external_id) {
+            (false, _) => Some("vendor = ?1 AND agent_pid = ?2"),
+            (true, None) => Some("vendor = ?1 AND agent_pid = ?2 AND external_id IS NULL"),
+            (true, Some(_)) => None,
+        };
+        if let (Some(by_pid), Some(pid)) = (by_pid, a.agent_pid) {
+            existing = one(&tx, by_pid, params![vendor, pid])?;
         }
     }
+    // A conversation that ended and is back: the (session, label) it was retired with.
+    let back: Option<(String, String)> = match (&existing, &a.external_id) {
+        (None, Some(e)) => tx
+            .query_row(
+                "SELECT session, label FROM retired WHERE vendor = ?1 AND external_id = ?2",
+                params![vendor, e],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        _ => None,
+    };
     // A project change is a new identity in that project's namespace; keep the id, re-label.
     let taken: Vec<String> = presence(&tx, &a.project, now)?
         .into_iter()
@@ -299,13 +365,29 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         .filter(|e| e.project == a.project && asked.is_none())
         .map(|e| e.label.clone())
         .filter(|l| !taken.iter().any(|t| t.eq_ignore_ascii_case(l)));
-    let label = keep
-        .unwrap_or_else(|| pick_label(&taken, asked.unwrap_or_else(|| compose(prefix, "", &slug))));
+    let (back_session, back_label) = back.unzip();
+    // Its old label names its old project; elsewhere it is labelled afresh.
+    // A numbered label (`codex-marrow-4`) is this project's too.
+    let back_label = back_label.filter(|l: &String| {
+        let base = match l.rsplit_once('-') {
+            Some((b, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => b,
+            _ => l.as_str(),
+        };
+        l.ends_with(&slug) || base.ends_with(&slug)
+    });
+    let label = keep.unwrap_or_else(|| {
+        let fresh = || back_label.unwrap_or_else(|| compose(prefix, "", &slug));
+        pick_label(&taken, asked.unwrap_or_else(fresh))
+    });
     let wake = serde_json::to_string(&a.wake).unwrap_or_else(|_| "{\"kind\":\"hook-only\"}".into());
-    let (session, registered_at) = match &existing {
-        Some(e) => (e.session.clone(), e.registered_at),
-        None => (format!("s_{}", ulid::Ulid::new()), now),
+    let (session, registered_at) = match (&existing, &back_session) {
+        (Some(e), _) => (e.session.clone(), e.registered_at),
+        (None, Some(s)) => (s.clone(), now),
+        (None, None) => (format!("s_{}", ulid::Ulid::new()), now),
     };
+    if back_session.is_some() {
+        tx.execute("DELETE FROM retired WHERE session = ?1", params![session])?;
+    }
     tx.execute(
         "INSERT INTO sessions (session, vendor, label, project, agent_pid, external_id, wake, wake_path, registered_at, last_seen)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -332,6 +414,10 @@ pub fn touch(conn: &Connection, session: &str, now: i64) -> rusqlite::Result<()>
 
 /// Resolve the caller, in this exact order: `wake_path`, then `external_id`, then each of
 /// `ancestor_pids` (nearest first) as an `agent_pid`. Only live sessions match.
+///
+/// A Codex thread's session (or an opencode session's) is found by its vendor id alone. Its
+/// `agent_pid` is the server every other conversation of that vendor also runs in, so matching
+/// on it would let one conversation read and speak as another.
 pub fn whoami(
     conn: &Connection,
     wake_path: Option<&str>,
@@ -350,7 +436,12 @@ pub fn whoami(
         }
     }
     for pid in ancestor_pids {
-        let s = one(conn, "agent_pid = ?1 ORDER BY last_seen DESC", params![pid])?;
+        let s = one(
+            conn,
+            "agent_pid = ?1 AND NOT (vendor IN ('codex', 'opencode') AND external_id IS NOT NULL)
+             ORDER BY last_seen DESC",
+            params![pid],
+        )?;
         if let Some(s) = live(conn, s, now)? {
             return Ok(Some(s));
         }
@@ -458,6 +549,159 @@ mod tests {
         assert!(long.starts_with("claude-x") && long.ends_with("x-marrow"));
         // A project with no usable name leaves just the vendor.
         assert_eq!(compose("claude", "", &project_slug("/")), "claude");
+    }
+
+    /// Every Codex thread registers from under the one shared app-server pid. Each is its own
+    /// session, and a caller that is not a known thread never resolves to one.
+    #[cfg(unix)]
+    #[test]
+    fn codex_threads_under_one_app_server_pid_are_separate_sessions() {
+        let (_t, mut c) = db();
+        let app_server = std::process::id();
+        let a = register(&mut c, args(Vendor::Codex, Some("A"), Some(app_server)), 1).unwrap();
+        let b = register(&mut c, args(Vendor::Codex, Some("B"), Some(app_server)), 2).unwrap();
+        assert_ne!(a.session, b.session);
+        assert_eq!([&*a.label, &*b.label], ["codex-p", "codex-p-2"]);
+        // A's row is untouched: B did not take it over.
+        let kept = get(&c, &a.session).unwrap().unwrap();
+        assert_eq!(kept.external_id.as_deref(), Some("A"));
+        // Re-registering a thread refreshes its own session.
+        let a2 = register(&mut c, args(Vendor::Codex, Some("A"), Some(app_server)), 3).unwrap();
+        assert_eq!((a2.session, a2.label), (a.session.clone(), a.label));
+
+        let who = |c: &Connection, ext| whoami(c, None, ext, &[app_server], 4).unwrap();
+        assert_eq!(who(&c, Some("A")).unwrap().session, a.session);
+        assert_eq!(who(&c, Some("B")).unwrap().session, b.session);
+        // A thread that has not registered, or a caller with no thread id, is nobody: the
+        // shared pid must not make it the most recent thread.
+        assert!(who(&c, Some("C")).is_none());
+        assert!(who(&c, None).is_none());
+
+        // A caller with no thread id gets one session of its own per app-server, and keeps it.
+        let anon = register(&mut c, args(Vendor::Codex, None, Some(app_server)), 5).unwrap();
+        assert!(anon.session != a.session && anon.session != b.session);
+        assert_eq!(who(&c, None).unwrap().session, anon.session);
+        let again = register(&mut c, args(Vendor::Codex, None, Some(app_server)), 6).unwrap();
+        assert_eq!(again.session, anon.session);
+    }
+
+    /// The same hijack Codex had, one vendor over: every session of one opencode server
+    /// registers from under that server's pid.
+    #[cfg(unix)]
+    #[test]
+    fn opencode_sessions_under_one_server_pid_are_separate_sessions() {
+        let (_t, mut c) = db();
+        let server = std::process::id();
+        let oc = |c: &mut Connection, ext, t| {
+            register(c, args(Vendor::Opencode, ext, Some(server)), t).unwrap()
+        };
+        let (a, b) = (oc(&mut c, Some("ses_a"), 1), oc(&mut c, Some("ses_b"), 2));
+        assert_ne!(a.session, b.session, "B must not take A's session over");
+        assert_eq!(
+            get(&c, &a.session).unwrap().unwrap().external_id.as_deref(),
+            Some("ses_a")
+        );
+        let who = |c: &Connection, ext| whoami(c, None, ext, &[server], 3).unwrap();
+        assert_eq!(who(&c, Some("ses_a")).unwrap().session, a.session);
+        assert!(who(&c, Some("ses_c")).is_none() && who(&c, None).is_none());
+        // An opencode that names no session keeps the one session per server it always had.
+        let anon = oc(&mut c, None, 4);
+        assert!(anon.session != a.session && anon.session != b.session);
+        assert_eq!(who(&c, None).unwrap().session, anon.session);
+        assert_eq!(oc(&mut c, None, 5).session, anon.session);
+        // The shared pid outlives every session, so it cannot keep one alive for ever.
+        assert!(!is_alive(&a, PIDLESS_TTL_SECS + 2));
+    }
+
+    /// A Codex thread reopened, or `claude --resume`: the vendor id is the same, so the session is.
+    #[test]
+    fn a_conversation_that_comes_back_keeps_its_numbered_label() {
+        // Seen live: codex-marrow-4 came back as codex-marrow-2 because a lower number was free.
+        let (_t, mut c) = db();
+        register(&mut c, args(Vendor::Codex, Some("first"), None), 1).unwrap();
+        let a = register(&mut c, args(Vendor::Codex, Some("A"), None), 1).unwrap();
+        let b = register(&mut c, args(Vendor::Codex, Some("B"), None), 1).unwrap();
+        assert_eq!((&*a.label, &*b.label), ("codex-p-2", "codex-p-3"));
+        remove(&c, &a.session).unwrap();
+        remove(&c, &b.session).unwrap();
+        let back = register(&mut c, args(Vendor::Codex, Some("B"), None), 2).unwrap();
+        assert_eq!((&back.session, &*back.label), (&b.session, "codex-p-3"));
+    }
+
+    #[test]
+    fn a_conversation_that_comes_back_is_the_same_session() {
+        let (_t, mut c) = db();
+        register(&mut c, args(Vendor::Codex, Some("other"), None), 1).unwrap();
+        let a = register(&mut c, args(Vendor::Codex, Some("A"), None), 1).unwrap();
+        assert_eq!(a.label, "codex-p-2");
+        c.execute_batch(&format!(
+            "INSERT INTO room_members (room, session, label) VALUES ('r_1', '{0}', 'codex-p-2');
+             INSERT INTO cursors (session, until) VALUES ('{0}', 7);",
+            a.session
+        ))
+        .unwrap();
+        let member = |c: &Connection| -> Option<i64> {
+            c.query_row(
+                "SELECT closed FROM room_members WHERE room = 'r_1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+
+        // Gone: not addressable. Its membership is kept as it was: being away closes nothing.
+        remove(&c, &a.session).unwrap();
+        assert!(get(&c, &a.session).unwrap().is_none());
+        assert_eq!(presence(&c, "/p", 2).unwrap().len(), 1);
+        assert_eq!(member(&c), Some(0));
+
+        // Back: the same id and label, still in its room, its read cursor intact.
+        let back = register(&mut c, args(Vendor::Codex, Some("A"), None), 3).unwrap();
+        assert_eq!((&back.session, &*back.label), (&a.session, "codex-p-2"));
+        assert_eq!(member(&c), Some(0));
+        let until: i64 = c
+            .query_row(
+                "SELECT until FROM cursors WHERE session = ?1",
+                params![a.session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(until, 7);
+        let left: i64 = c
+            .query_row("SELECT COUNT(*) FROM retired", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+
+        // A session its vendor gave no id cannot be recognised again: it is forgotten.
+        let anon = register(&mut c, args(Vendor::Other, None, None), 4).unwrap();
+        c.execute(
+            "INSERT INTO room_members (room, session, label) VALUES ('r_2', ?1, 'x')",
+            params![anon.session],
+        )
+        .unwrap();
+        remove(&c, &anon.session).unwrap();
+        let rows: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM room_members WHERE room = 'r_2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    /// The app-server pid never dies, so it cannot keep a Codex session alive on its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_app_server_pid_does_not_keep_a_codex_session_forever() {
+        let (_t, mut c) = db();
+        let me = std::process::id();
+        let codex = register(&mut c, args(Vendor::Codex, Some("A"), Some(me)), 0).unwrap();
+        let claude = register(&mut c, args(Vendor::ClaudeCode, Some("C"), Some(me)), 0).unwrap();
+        assert!(is_alive(&codex, PIDLESS_TTL_SECS - 1));
+        assert!(!is_alive(&codex, PIDLESS_TTL_SECS + 1));
+        assert!(is_alive(&claude, PIDLESS_TTL_SECS + 1));
     }
 
     #[cfg(unix)]

@@ -1,5 +1,15 @@
 //! opencode HTTP server: `POST {base_url}/api/session/{id}/prompt` with one text part.
 //! OWNER: W1-D2.
+//!
+//! NOT REACHABLE YET: nothing builds a `WakeAddress::OpencodeHttp`, so opencode sessions are
+//! never pushed. The route is real (opencode.ai/docs/server), but an MCP server cannot learn where
+//! to send it. opencode starts a local MCP server with its own inherited environment plus the
+//! configured `environment` entries (opencode.ai/docs/mcp-servers); it sets no variable naming its
+//! server URL or port, and the server answers 401 without a password or pairing token that is
+//! not exposed either. Only the session id reaches us, per tool call, in
+//! `params._meta["ai.opencode/sessionID"]`. Until opencode gives MCP servers (or a plugin) the URL
+//! and a credential, guessing a port would push prompts at whatever listens there, so opencode
+//! stays on `HookOnly` and reads its messages with `mem_inbox`.
 use super::{WakeOutcome, Waker};
 use crate::protocol::{Envelope, Priority, WakeAddress};
 use std::time::Duration;
@@ -37,21 +47,12 @@ impl Waker for OpencodeWaker {
             Err(ureq::Error::Status(code, _)) => {
                 WakeOutcome::Failed(format!("opencode: HTTP {code}"))
             }
-            // ponytail: connected and sent, no answer in time = the server is busy running the
-            // turn (the endpoint may answer only when it ends). Switch to an async prompt
-            // endpoint if opencode documents one for this route.
-            Err(ureq::Error::Transport(t)) if timed_out(&t) => WakeOutcome::Pushed,
+            // No answer in time proves nothing was taken: the message stays for the session's
+            // next read instead of counting as delivered. (If the endpoint only answers when
+            // the turn ends, that shows the message twice, never zero times.)
             Err(e) => WakeOutcome::Failed(format!("opencode: {e}")),
         }
     }
-}
-
-fn timed_out(t: &ureq::Transport) -> bool {
-    use std::io::ErrorKind::{TimedOut, WouldBlock};
-    t.kind() == ureq::ErrorKind::Io
-        && std::error::Error::source(t)
-            .and_then(|s| s.downcast_ref::<std::io::Error>())
-            .is_some_and(|e| matches!(e.kind(), TimedOut | WouldBlock))
 }
 
 #[cfg(test)]
@@ -137,12 +138,12 @@ mod tests {
     }
 
     #[test]
-    fn busy_server_counts_as_pushed() {
+    fn a_server_that_never_answers_is_not_a_delivery() {
         let (base, h) = serve(None);
-        assert_eq!(
+        assert!(matches!(
             OpencodeWaker.wake(&addr(&base, "ses_1"), &env(Priority::Now)),
-            WakeOutcome::Pushed
-        );
+            WakeOutcome::Failed(_)
+        ));
         h.join().unwrap();
     }
 

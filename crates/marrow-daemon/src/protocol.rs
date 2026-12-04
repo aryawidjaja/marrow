@@ -45,12 +45,15 @@ pub enum WakeAddress {
     /// Codex shared app-server control socket (`$CODEX_HOME/app-server-control/app-server-control.sock`)
     /// and the thread to drive with `turn/start` (idle) or `turn/steer` (mid-turn).
     CodexAppServer { socket: String, thread_id: String },
-    /// opencode HTTP server and its session id (`POST /api/session/{id}/prompt`).
+    /// opencode HTTP server and its session id (`POST /api/session/{id}/prompt`). Nothing
+    /// constructs this yet: opencode does not tell an MCP server its server URL or credentials
+    /// (see `wake/opencode.rs`), so opencode sessions register as `HookOnly`.
     OpencodeHttp {
         base_url: String,
         session_id: String,
     },
-    /// No push path. Delivered at the next turn boundary by hooks or the tool-result notice.
+    /// No push path. Hooks deliver at the next turn boundary (Claude Code, Codex); a client
+    /// without Marrow hooks (opencode, Cursor) sees its messages when it calls `mem_inbox`.
     HookOnly,
 }
 
@@ -79,7 +82,8 @@ pub struct SessionInfo {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Ping,
-    /// Register (or refresh) a live session. Idempotent on (vendor, external_id) or agent_pid.
+    /// Register (or refresh) a live session. Idempotent on (vendor, external_id) or agent_pid;
+    /// for Codex, whose pid is an app-server shared by every thread, on the external id alone.
     Register {
         vendor: Vendor,
         project: String,
@@ -215,6 +219,10 @@ pub struct Message {
     /// history). Lets the turn-boundary hook inject only what was NOT already pushed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryState>,
+    /// A push of this message into the reader is under way right now (unread `Inbox` only). The
+    /// turn-boundary hook leaves it for the push, and shows it later if the push fails.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_flight: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
