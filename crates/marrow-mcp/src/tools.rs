@@ -22,6 +22,26 @@ pub fn remember_client(client: &Value) {
     }
 }
 
+/// The conversation the tool call being served came from, when the client says: see
+/// [`remember_caller`].
+pub(crate) static CALLER: RwLock<Option<String>> = RwLock::new(None);
+
+/// Record which conversation is calling, from a `tools/call` request's `_meta`. Codex sends
+/// `sessionId` and `threadId` there on every call (codex-rs/core/src/mcp_tool_call.rs,
+/// `with_mcp_tool_call_ids_meta`; present in 0.172.0 and 0.174.0). `sessionId` is preferred: it
+/// is the value Codex hooks get as `session_id`, and for a sub-agent it names the conversation
+/// the user is in rather than the sub-agent's own thread. Calls are served one at a time, so the
+/// last one recorded is the one in flight; a call without `_meta` clears it.
+pub fn remember_caller(meta: Option<&Value>) {
+    let id = ["sessionId", "threadId"]
+        .iter()
+        .find_map(|k| meta?.get(k)?.as_str())
+        .filter(|id| !id.is_empty());
+    if let Ok(mut w) = CALLER.write() {
+        *w = id.map(String::from);
+    }
+}
+
 /// The author to record when a tool call does not name one: the connected agent, e.g. `claude-code`
 /// or `codex`. An agent that passes `by` explicitly still wins.
 pub(crate) fn author(args: &Value) -> String {

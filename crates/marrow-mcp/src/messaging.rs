@@ -6,6 +6,15 @@
 //! (the nearest non-shell ancestor). Unknown sessions `Register` themselves. If the daemon is
 //! unavailable (Windows, or it will not start) callers fall back to the old ledger channel.
 //!
+//! Codex is the exception to "the agent pid": every Codex thread, and every MCP server Codex
+//! starts, lives under one shared `codex app-server`, and Codex gives an MCP server no
+//! environment that names its thread (it starts them with a fixed, clean one). A Codex session
+//! is therefore known only by its thread id: hooks get it on stdin, and an MCP call gets it in
+//! the request's `_meta` ([`crate::tools::remember_caller`]). LIMIT: a Codex that sends no
+//! `_meta` (older than the versions checked there) leaves its MCP calls with no thread id. They
+//! then speak as one hook-only session shared by all such threads of that app-server, never as
+//! another thread's session, and replies reach them only through `mem_inbox`.
+//!
 //! `Resume` is deliberately never reachable from here: only a person (CLI/dashboard) un-pauses a
 //! room the loop guard halted.
 
@@ -318,7 +327,8 @@ pub fn relabel(
 
 /// Resolve without registering. Only the agent pid itself is offered as an ancestor (not the
 /// whole chain), and a session of another vendor is never accepted: an agent started from
-/// another agent's shell must not speak as its parent.
+/// another agent's shell must not speak as its parent. A Codex thread that knows its id is found
+/// by that id or not at all: its pid is the shared app-server's, and would find some other caller.
 fn whoami(
     vendor: Vendor,
     external_id: Option<String>,
@@ -329,6 +339,7 @@ fn whoami(
         WakeAddress::ClaudeSocket { path, .. } => Some(path.clone()),
         _ => None,
     };
+    let pid = pid.filter(|_| vendor != Vendor::Codex || external_id.is_none());
     match rpc(Request::Whoami {
         wake_path,
         external_id,
@@ -358,7 +369,13 @@ pub fn call(root: &Path, name: &str, args: &Value) -> Option<Result<String, Stri
     }
     let project = project_key(root);
     let vendor = mcp_vendor();
-    let me = match session(&project, vendor, None, wake_from_env(vendor, None), false) {
+    // Only Codex needs telling which conversation is calling (see the module docs); the others
+    // are told apart by their socket or their own process.
+    let thread = (vendor == Vendor::Codex)
+        .then(|| crate::tools::CALLER.read().ok()?.clone())
+        .flatten();
+    let wake = wake_from_env(vendor, thread.as_deref());
+    let me = match session(&project, vendor, thread, wake, false) {
         Ok(s) => s,
         Err(Fail::Unavailable(_)) => return None,
         Err(Fail::Daemon(e)) => return Some(Err(e)),
