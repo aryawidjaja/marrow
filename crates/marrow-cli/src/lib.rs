@@ -1358,18 +1358,12 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             let from = if at_terminal() {
                 "human".to_string()
             } else {
-                // No terminal: an agent's tool shell. It speaks as an ordinary session, so the
-                // loop guard applies in full.
+                // No terminal: an agent's tool shell. It speaks as that agent's session, so the
+                // loop guard applies in full and replies reach the agent.
                 client::ensure_running()?;
-                messaging::session(
-                    &project,
-                    marrow_daemon::protocol::Vendor::Other,
-                    None,
-                    marrow_daemon::protocol::WakeAddress::HookOnly,
-                    false,
-                )
-                .map_err(messaging::Fail::message)?
-                .session
+                messaging::shell_session(&project)
+                    .map_err(messaging::Fail::message)?
+                    .session
             };
             let req = Request::Send(SendRequest {
                 from,

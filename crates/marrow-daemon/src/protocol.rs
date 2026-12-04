@@ -79,7 +79,8 @@ pub struct SessionInfo {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Ping,
-    /// Register (or refresh) a live session. Idempotent on (vendor, external_id) or agent_pid.
+    /// Register (or refresh) a live session. Idempotent on (vendor, external_id) or agent_pid;
+    /// for Codex, whose pid is an app-server shared by every thread, on the external id alone.
     Register {
         vendor: Vendor,
         project: String,

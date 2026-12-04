@@ -169,6 +169,37 @@ fn two_codex_threads_under_one_app_server_stay_apart() {
         assert_eq!(who.lines().count(), 3, "{who}");
     }
 
+    // `marrow send` typed in an agent's shell speaks as that agent, not as a new session that
+    // no hook reads: Codex names the thread in the command's environment, Claude is its process.
+    std::env::set_var("CODEX_THREAD_ID", "thread-b");
+    assert_eq!(
+        messaging::shell_session(&project).unwrap().session,
+        b.session
+    );
+    std::env::remove_var("CODEX_THREAD_ID");
+    let mut claude_proc = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    std::env::set_var("MARROW_AGENT_PID", claude_proc.id().to_string());
+    let hook_only = marrow_daemon::protocol::WakeAddress::HookOnly;
+    let claude = messaging::session(
+        &project,
+        Vendor::ClaudeCode,
+        Some("claude-1".into()),
+        hook_only,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        messaging::shell_session(&project).unwrap().session,
+        claude.session
+    );
+    let who = call(root, Some("thread-a"), "mem_who", json!({}));
+    assert_eq!(who.lines().count(), 4, "{who}");
+    let _ = claude_proc.kill();
+    let _ = claude_proc.wait();
+
     stop_tx.write_all(b"x").unwrap();
     srv.join().unwrap();
     let _ = app_server.kill();

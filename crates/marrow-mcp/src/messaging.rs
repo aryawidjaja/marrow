@@ -301,6 +301,26 @@ pub fn session(
     }
 }
 
+/// The session a command run from an agent's own shell speaks as (`marrow send`): the agent's
+/// session, whatever its vendor, so that replies land where its hooks and inbox read. Codex names
+/// the thread in `CODEX_THREAD_ID` for every command it runs (codex-rs/core/src/exec_env.rs);
+/// any other agent is the nearest non-shell ancestor. Only a caller that no session matches
+/// registers one of its own.
+pub fn shell_session(project: &str) -> Result<SessionInfo, Fail> {
+    let thread = std::env::var("CODEX_THREAD_ID")
+        .ok()
+        .filter(|t| !t.is_empty());
+    match rpc(Request::Whoami {
+        wake_path: None,
+        external_id: thread,
+        ancestor_pids: agent_pid().into_iter().collect(),
+    }) {
+        Ok(Response::Session(s)) if s.project == project => Ok(s),
+        Err(Fail::Unavailable(e)) => Err(Fail::Unavailable(e)),
+        _ => session(project, Vendor::Other, None, WakeAddress::HookOnly, false),
+    }
+}
+
 /// Re-register `me` asking for the label `{model}-{name}` (the daemon adds vendor and project).
 /// With neither, `me` comes back untouched.
 pub fn relabel(
