@@ -1908,13 +1908,13 @@ fn session_cmd(
                 .map_err(messaging::Fail::message)?;
             writeln!(out, "{} {}", s.label, s.session).ok();
         }
-        SessionCmd::Unregister { session, vendor } => {
+        // `--vendor` is still accepted, but the calling session is found as `marrow send` finds
+        // it: a Codex thread by the id in its environment, any other agent by its process.
+        SessionCmd::Unregister { session, vendor: _ } => {
             let session = match session {
                 Some(s) => s,
                 None => {
-                    let vendor = messaging::vendor_from(&vendor);
-                    let wake = messaging::wake_from_env(vendor, None);
-                    messaging::session(&project, vendor, None, wake, false)
+                    messaging::shell_session(&project)
                         .map_err(messaging::Fail::message)?
                         .session
                 }

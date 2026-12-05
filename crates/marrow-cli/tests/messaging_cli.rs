@@ -195,6 +195,14 @@ fn an_agents_shell_and_hooks_speak_and_read_as_that_agent() {
         assert!(history.contains(said), "{history}");
     }
 
+    // `session unregister` from a thread's shell forgets that thread, not a session made up
+    // for the occasion.
+    let args = ["session", "unregister", "--vendor", "codex"];
+    assert_eq!(in_thread("thread-c", &args), "unregistered\n");
+    let who = marrow(root, &["who"]);
+    assert!(!who.contains("codex-marrow-3"), "{who}");
+    assert_eq!(who.lines().count(), 2, "{who}");
+
     // A broken activity ledger must not cost the reader its mail: the notice is still printed.
     in_thread(
         "thread-b",
