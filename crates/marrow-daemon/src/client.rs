@@ -127,7 +127,8 @@ pub fn request_at(_socket: &Path, _req: &Request) -> Result<Response, String> {
 
 /// Make sure a daemon of at least this protocol answers on the default socket, spawning a detached
 /// `marrowd` if not. An older daemon left running by an upgrade is stopped first: it would ignore
-/// request fields it does not know. A newer one is accepted as it is.
+/// request fields it does not know. A newer one is accepted as it is, and so is an older one
+/// when the `marrowd` that would replace it is no newer.
 /// Bounded: returns within ~4 s whatever happens.
 #[cfg(unix)]
 pub fn ensure_running() -> Result<(), String> {
@@ -161,6 +162,9 @@ pub fn ensure_running() -> Result<(), String> {
     }
     match answering() {
         Some(p) if p >= PROTOCOL_VERSION => return Ok(()),
+        // The marrowd we would start is no newer (pinned, a partial install): stopping this one
+        // would bring the same one back, on every call. An older daemon beats none.
+        Some(p) if spawn_protocol().is_none_or(|new| new <= p) => return Ok(()),
         // Under the spawn lock, so only one client stops it; the pid is the one it reports
         // (what `marrow daemon stop` uses).
         Some(_) => {
@@ -206,6 +210,34 @@ fn daemon_bin() -> std::path::PathBuf {
         .and_then(|e| e.parent().map(|p| p.join("marrowd")))
         .filter(|p| p.is_file())
         .unwrap_or_else(|| "marrowd".into())
+}
+
+/// The protocol `marrowd --version` reports for the binary we would spawn. None from one older
+/// than the flag: with a daemon running it finds the lock held and exits, printing nothing.
+#[cfg(unix)]
+fn spawn_protocol() -> Option<u32> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(daemon_bin())
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while matches!(child.try_wait(), Ok(None)) {
+        // Only if the running daemon exited meanwhile and an old binary took its place.
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    out.split_whitespace().last()?.parse().ok()
 }
 
 /// Start `marrowd` in its own session, double-forked so it is reparented to init (no zombie,
