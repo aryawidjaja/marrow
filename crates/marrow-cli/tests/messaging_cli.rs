@@ -203,6 +203,21 @@ fn an_agents_shell_and_hooks_speak_and_read_as_that_agent() {
     assert!(!who.contains("codex-marrow-3"), "{who}");
     assert_eq!(who.lines().count(), 2, "{who}");
 
+    // A thread's shell run against another project is still that thread: it must not speak or
+    // unregister there as a session made up on the app-server's pid.
+    let other = &proj.path().join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    std::env::set_var("CODEX_THREAD_ID", "thread-a");
+    for args in [&["send", "--to", "all", "Anyone?"][..], &args] {
+        let mut full = vec!["marrow", "--root", other.to_str().unwrap()];
+        full.extend_from_slice(args);
+        let e = run(Cli::parse_from(full), &mut Vec::new()).expect_err("another project");
+        assert!(e.contains("another project"), "{e}");
+    }
+    std::env::remove_var("CODEX_THREAD_ID");
+    assert!(marrow(other, &["who"]).contains("nobody is live"));
+    assert_eq!(marrow(root, &["who"]).lines().count(), 2);
+
     // A broken activity ledger must not cost the reader its mail: the notice is still printed.
     in_thread(
         "thread-b",

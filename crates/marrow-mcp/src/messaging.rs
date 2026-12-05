@@ -337,6 +337,11 @@ pub fn shell_session(project: &str) -> Result<SessionInfo, Fail> {
         ancestor_pids: pid.into_iter().collect(),
     }) {
         Ok(Response::Session(s)) if s.project == project => Ok(s),
+        // Still that thread: a session made up here would share the app-server's pid with it.
+        Ok(Response::Session(s)) if thread.is_some() => Err(Fail::Daemon(format!(
+            "this Codex thread is registered in another project ({}) as {}; run the command there",
+            s.project, s.label
+        ))),
         Err(e @ (Fail::Unavailable(_) | Fail::Broken(_))) => Err(e),
         // A Codex thread the daemon has not met yet is still that thread, not a stranger.
         Err(Fail::Daemon(_)) if thread.is_some() => {
