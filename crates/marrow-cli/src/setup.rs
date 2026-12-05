@@ -433,8 +433,9 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         "$CLAUDE_PROJECT_DIR/.claude/hooks".to_string()
     };
     // A plugin enabled in this project only covers this project, not what a global setup is for.
-    let plugin = (!global && plugin_enabled(&project_dir))
-        || user_dir.as_deref().is_some_and(plugin_enabled);
+    let project_plugin = plugin_enabled(&project_dir);
+    let user_plugin = user_dir.as_deref().is_some_and(plugin_enabled);
+    let plugin = (!global && project_plugin) || user_plugin;
     let hooks_elsewhere = if plugin {
         Some("the Marrow plugin")
     } else if !global
@@ -469,7 +470,7 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         )
         .ok();
     }
-    if plugin {
+    if user_plugin {
         // The plugin declares the server itself (`mcpServers` in its plugin.json). A registration left
         // by an earlier setup names the same binary by another path, so Claude Code would not
         // recognise it as a duplicate and would load the tools twice.
@@ -479,8 +480,22 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
             "  mcp         -> provided by the Marrow plugin; setup's own registration removed so it loads once"
         )
         .ok();
+    } else if plugin {
+        // Other projects rely on the user-scope registration: it is neither added nor removed.
+        writeln!(
+            out,
+            "  mcp         -> provided by the Marrow plugin in this project"
+        )
+        .ok();
     } else {
         register_mcp(&bin_dir, out);
+        if project_plugin {
+            writeln!(
+                out,
+                "  note        -> this project enables the Marrow plugin itself, so hooks and tools may load twice here;\n                 enable the plugin globally instead, or disable it in this project"
+            )
+            .ok();
+        }
     }
 
     // Codex reads neither `.claude/` nor CLAUDE.md, so it needs its own MCP registration and its

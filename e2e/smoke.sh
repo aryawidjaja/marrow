@@ -459,8 +459,14 @@ check "a first setup in home writes absolute hook paths" "$(cat "$CLAUDE_CONFIG_
 (cd "$HOME" && "$marrow" uninstall > /dev/null 2>&1 || true)
 # The plugin enabled in one project only does not cover the others: global hooks still go in.
 printf '{"enabledPlugins":{"marrow@marrow":true}}' > "$proj5/.claude/settings.json"
-s5 setup --global
+twice="$("$marrow" --root "$proj5" setup --global 2>&1 || true)"
 check "global setup from a plugin project still wires the user-level hooks" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "marrow-bootstrap.sh"
+check "global setup from a plugin project says that project may load Marrow twice" "$twice" "may load twice"
+# Nor does it stand in for the user-scope MCP server the other projects use.
+: > "$stub_log"
+s5 setup
+absent "project setup with a project-only plugin keeps the user-scope MCP server" "$(cat "$stub_log")" "claude mcp remove marrow -s user"
+s5 uninstall
 s5 uninstall --global
 rm -f "$proj5/.claude/settings.json"
 # Global files setup cannot merge into: the project's hooks are then the only ones, so they stay.
