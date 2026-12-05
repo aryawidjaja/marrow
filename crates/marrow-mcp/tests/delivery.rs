@@ -72,6 +72,7 @@ fn unread(session: &str) -> Vec<Message> {
         session: session.into(),
         room: None,
         limit: Some(200),
+        after: None,
     }) {
         Ok(Response::Messages(m)) => m,
         r => panic!("{r:?}"),
@@ -259,8 +260,9 @@ fn every_message_is_shown_once_and_never_lost() {
     assert!(n.contains("the release branch is cut"), "{n}");
     assert!(notice().is_none());
 
-    // A full window of mail the hook could only count ("+N more") is not acked away unread: each
-    // turn shows the next few, and the inbox keeps the rest.
+    // A full window of mail the hook could only count ("+N more") is not acked away: it stays
+    // unread in the inbox, and the next new message is still shown at the next turn.
+    let first_unread = unread(&b_id)[0].id;
     for i in 0..205 {
         ask(&format!("FYI note {i}"), false);
     }
@@ -269,11 +271,21 @@ fn every_message_is_shown_once_and_never_lost() {
         n.contains("FYI note 0") && n.contains("more in mem_inbox"),
         "{n}"
     );
-    let n = notice().unwrap();
-    assert!(n.contains("FYI note 3") && !n.contains("FYI note 0"), "{n}");
+    let mut turns = 0;
+    while notice().is_some() {
+        turns += 1;
+    }
+    assert!(turns <= 2, "the backlog took {turns} more turns");
+    ask("FYI the tag is pushed", false);
+    let n = notice().expect("new mail is shown at the next turn");
     assert!(
-        unread(&b_id).iter().any(|m| m.body == "FYI note 0"),
-        "the hook acked notes it only counted"
+        n.contains("the tag is pushed") && !n.contains("FYI note 0"),
+        "{n}"
+    );
+    assert_eq!(
+        unread(&b_id)[0].id,
+        first_unread,
+        "the hook moved the agent's cursor"
     );
 
     // A Codex conversation the daemon let go (its window closed, it sat idle past its lease).

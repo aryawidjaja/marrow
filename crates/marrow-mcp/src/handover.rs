@@ -363,6 +363,7 @@ fn build(store: &Store, root: &Path, to: Option<&str>, since_secs: i64) -> Resul
                     session: "human".into(),
                     room: Some(r.room.clone()),
                     limit: Some(100),
+                    after: None,
                 }) else {
                     continue;
                 };

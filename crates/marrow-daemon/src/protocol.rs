@@ -105,10 +105,14 @@ pub enum Request {
     },
     Send(SendRequest),
     /// Unread messages for `session`, oldest first. With `room`, that room's history instead.
+    /// `after` starts past that message id without moving the session's cursor (the turn hook's
+    /// watermark), so a reader that is not the agent never acks for it.
     Inbox {
         session: String,
         room: Option<String>,
         limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<i64>,
     },
     /// Mark everything up to and including `until` read for this session (per-session cursor).
     Ack {

@@ -563,6 +563,7 @@ fn reply(me: &SessionInfo, args: &Value) -> Result<String, Fail> {
         session: me.session.clone(),
         room: Some(room.clone()),
         limit: Some(20),
+        after: None,
     })? {
         Response::Messages(m) => m
             .iter()
@@ -639,6 +640,7 @@ fn inbox(me: &SessionInfo, args: &Value) -> Result<String, Fail> {
             session: me.session.clone(),
             room: Some(room.clone()),
             limit: Some(100),
+            after: None,
         })?)?;
         let mut out = format!("room {room}: {} message(s)\n", msgs.len());
         for m in &msgs {
@@ -663,6 +665,7 @@ fn inbox(me: &SessionInfo, args: &Value) -> Result<String, Fail> {
         session: me.session.clone(),
         room: None,
         limit: Some(PAGE),
+        after: None,
     })?)?;
     if msgs.is_empty() {
         return Ok(format!("no unread messages (you are {})", me.label));
@@ -812,12 +815,13 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
     if me.project != project || !client::valid_session_id(&me.session) {
         return None;
     }
-    let unread = || {
+    let unread = |after: i64| {
         messages(
             rpc(Request::Inbox {
                 session: me.session.clone(),
                 room: None,
                 limit: Some(NOTICE_WINDOW),
+                after: Some(after),
             })
             .ok()?,
         )
@@ -831,16 +835,15 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
         .unwrap_or(0);
     let mut shown = was;
     let mut fresh: Vec<Message> = Vec::new();
-    // The inbox is read oldest first from the ack cursor, and nothing makes an agent ack. Once a
-    // full window of mail this hook has settled (pushed, shown, acks) sits there, newer messages
-    // would never be seen here.
-    // ponytail: ack that window to move on, a few windows per turn; give `Inbox` an `after` id if
-    // hooks should ever leave the agent's cursor alone.
+    // Read past the watermark, not from the agent's ack cursor: the hook never acks, so mail the
+    // notice only counts ("+N more in mem_inbox") stays unread there, and new mail behind a full
+    // window of settled mail is still reached.
     for _ in 0..8 {
-        let msgs = unread()?;
+        let msgs = unread(shown)?;
         let full = msgs.len() == NOTICE_WINDOW as usize;
         let mut waiting = false;
         for m in msgs {
+            // A daemon older than `after` reads from the cursor: skip what this hook has passed.
             if m.id <= shown {
                 continue;
             }
@@ -848,32 +851,18 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
                 waiting = true;
                 break;
             }
+            shown = m.id;
             let handled = matches!(
                 m.delivery,
                 Some(DeliveryState::Pushed | DeliveryState::Read)
             );
-            let new = m.kind == MsgKind::Normal && !handled;
-            // Past what the notice prints, a message is only counted ("+N more"): the watermark
-            // stops before it, so a later turn shows it and the ack below never passes it unseen.
-            if fresh.len() >= NOTICE_SHOW {
-                if new {
-                    fresh.push(m);
-                }
-                continue;
-            }
-            shown = m.id;
-            if new {
+            if m.kind == MsgKind::Normal && !handled {
                 fresh.push(m);
             }
         }
         if !fresh.is_empty() || waiting || !full {
             break;
         }
-        rpc(Request::Ack {
-            session: me.session.clone(),
-            until: shown,
-        })
-        .ok()?;
     }
     if shown > was {
         let _ = marrow_daemon::paths::ensure_private_dir(&mark).and_then(|_| {

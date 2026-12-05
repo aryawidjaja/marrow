@@ -1852,6 +1852,7 @@ fn daemon_inbox(root: &std::path::Path, room: Option<&str>) -> Option<String> {
             session: "human".into(),
             room: Some(r.into()),
             limit: Some(200),
+            after: None,
         },
         None => Request::Rooms {
             session: None,

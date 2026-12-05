@@ -62,6 +62,7 @@ pub(crate) fn get(root: &Path, query: &HashMap<String, String>) -> Result<Respon
             session: "human".into(),
             room: Some(room.clone()),
             limit: Some(MESSAGES),
+            after: None,
         })?;
         let Reply::Messages(messages) = reply else {
             return Ok(unexpected(reply));
@@ -253,6 +254,7 @@ fn latest(room: &str) -> Option<i64> {
         session: "human".into(),
         room: Some(room.into()),
         limit: Some(1),
+        after: None,
     }) {
         Ok(Reply::Messages(m)) => m.last().map(|m| m.id),
         _ => None,

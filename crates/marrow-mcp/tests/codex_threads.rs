@@ -217,6 +217,7 @@ fn two_codex_threads_under_one_app_server_stay_apart() {
         session: b.session.clone(),
         room: Some(room.into()),
         limit: None,
+        after: None,
     });
     let Ok(marrow_daemon::protocol::Response::Messages(history)) = history else {
         panic!("{history:?}");

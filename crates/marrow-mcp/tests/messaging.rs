@@ -228,8 +228,6 @@ fn two_sessions_talk_through_mcp() {
     }
     let n = messaging::turn_notice(&project, Vendor::ClaudeCode, None).expect("notice");
     assert!(n.contains("more in mem_inbox"), "{n}");
-    // Mail that was only counted is shown at later turns, a few at a time.
-    while messaging::turn_notice(&project, Vendor::ClaudeCode, None).is_some() {}
     fyi("the release branch is cut".into());
     let n = messaging::turn_notice(&project, Vendor::ClaudeCode, None).expect("new mail is shown");
     assert!(n.contains("the release branch is cut"), "{n}");

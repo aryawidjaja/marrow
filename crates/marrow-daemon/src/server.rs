@@ -349,8 +349,9 @@ impl Daemon {
                 session,
                 room,
                 limit,
+                after,
             } => self
-                .inbox(&session, room.as_deref(), limit)
+                .inbox(&session, room.as_deref(), limit, after)
                 .map(Response::Messages),
             Request::Ack { session, until } => self
                 .ack(&session, until)
@@ -899,7 +900,13 @@ impl Daemon {
     /// Unread mail, or one room's history. History is for members only: a session must belong to
     /// the room and be registered in the room's project. `human` (the dashboard/CLI, i.e. the
     /// person who owns this 0600 socket) may read any room.
-    fn inbox(&self, session: &str, room: Option<&str>, limit: Option<u32>) -> Res<Vec<Message>> {
+    fn inbox(
+        &self,
+        session: &str,
+        room: Option<&str>,
+        limit: Option<u32>,
+        after: Option<i64>,
+    ) -> Res<Vec<Message>> {
         let c = self.conn();
         if let (Some(room), false) = (room, session == "human") {
             let member = c
@@ -916,7 +923,7 @@ impl Daemon {
                 return Err(format!("not a member of room `{room}`"));
             }
         }
-        Self::read_messages(&c, session, room, limit).map_err(db_err)
+        Self::read_messages(&c, session, room, limit, after).map_err(db_err)
     }
 
     fn read_messages(
@@ -924,6 +931,7 @@ impl Daemon {
         session: &str,
         room: Option<&str>,
         limit: Option<u32>,
+        after: Option<i64>,
     ) -> rusqlite::Result<Vec<Message>> {
         let limit = limit.unwrap_or(50).clamp(1, 200);
         let _ = registry::touch(c, session, now());
@@ -948,11 +956,14 @@ impl Daemon {
                     "{SEL}, d.state,
                         d.state = 'recorded' AND d.note = 'waking' AND COALESCE(d.woke_at, 0) >= ?3
                      {FROM} JOIN deliveries d ON d.msg_id = m.id AND d.session = ?1
-                     WHERE m.id > COALESCE((SELECT until FROM cursors WHERE session = ?1), 0)
+                     WHERE m.id > MAX(COALESCE((SELECT until FROM cursors WHERE session = ?1), 0), ?4)
                      ORDER BY m.id LIMIT ?2"
                 ))?;
                 let pending = now() - WAKE_PENDING_SECS;
-                let rows = st.query_map(params![session, limit, pending], msg_row)?;
+                let rows = st.query_map(
+                    params![session, limit, pending, after.unwrap_or(0)],
+                    msg_row,
+                )?;
                 rows.collect::<rusqlite::Result<_>>()?
             }
         };
@@ -1400,6 +1411,7 @@ mod tests {
             session: s.into(),
             room: None,
             limit: None,
+            after: None,
         }) {
             Response::Messages(m) => m,
             r => panic!("{r:?}"),
@@ -1475,6 +1487,7 @@ mod tests {
             session: a.session.clone(),
             room: Some(r.room),
             limit: None,
+            after: None,
         }) {
             Response::Messages(m) => m,
             r => panic!("{r:?}"),
@@ -1846,6 +1859,7 @@ mod tests {
                 session: s.into(),
                 room: Some(r.room.clone()),
                 limit: None,
+                after: None,
             })
         };
         assert!(matches!(hist(&b.session), Response::Messages(m) if m.len() == 1));
@@ -1959,7 +1973,7 @@ mod tests {
             .unwrap()
             .iter()
             .any(|f| f["params"]["threadId"] == "thread-b"));
-        assert!(t.d.inbox(&b.session, None, None).unwrap().is_empty());
+        assert!(t.d.inbox(&b.session, None, None, None).unwrap().is_empty());
 
         // A's window closes; the app-server, and so A's agent pid, lives on. The message must
         // not be pushed (that would load the thread and run a turn nobody sees): it stays
@@ -1986,7 +2000,7 @@ mod tests {
         open.lock().unwrap().push("thread-a".into());
         let back = codex("thread-a");
         assert_eq!((&back.session, &back.label), (&a.session, &a.label));
-        let unread = t.d.inbox(&a.session, None, None).unwrap();
+        let unread = t.d.inbox(&a.session, None, None, None).unwrap();
         let waiting = unread.iter().find(|m| m.body == "and the migration?");
         assert_eq!(waiting.unwrap().delivery, Some(DeliveryState::Recorded));
 
@@ -2031,7 +2045,7 @@ mod tests {
     }
 
     fn unread(d: &Daemon, session: &str) -> Vec<Message> {
-        d.inbox(session, None, Some(200)).unwrap()
+        d.inbox(session, None, Some(200), None).unwrap()
     }
 
     fn in_room(from: &str, room: &str, body: &str) -> SendRequest {
@@ -2231,7 +2245,7 @@ mod tests {
         assert_eq!(mail_rooms(&x2), set(&[&k1.room, &k3.room]));
         assert_eq!(mail_rooms(&x1), set(&[&k1.room, &k2.room]));
         assert_eq!(mail_rooms(&c2), set(&[&k1.room, &k2.room, &k3.room]));
-        assert!(d.inbox(&c1.session, Some(&k2.room), None).is_err());
+        assert!(d.inbox(&c1.session, Some(&k2.room), None, None).is_err());
     }
 
     /// Thanking the first agent to answer does not take the question back: the next agent's
@@ -2467,7 +2481,10 @@ mod tests {
             [s[2].session.clone()],
             "a and b hear none of it"
         );
-        assert!(t.d.inbox(&s[2].session, Some(&ab.room), None).is_err());
+        assert!(t
+            .d
+            .inbox(&s[2].session, Some(&ab.room), None, None)
+            .is_err());
         // Within a group the topic still finds its room, and a member can bring someone in.
         assert_eq!(topic(1, &[], "Version 7 ships").0.room, ab.room);
         assert_eq!(topic(0, &[2], "Can you review version 7").0.room, ab.room);
@@ -2868,7 +2885,7 @@ mod tests {
         assert!(pushed.ends_with("mem_inbox with this room has the full text)"));
         let text = crate::wake::render(&jobs[0].env);
         assert!(text.contains(&format!("({}, codex), NOT from your user", evil.label)));
-        let hist = t.d.inbox(&a.session, Some(&r.room), None).unwrap();
+        let hist = t.d.inbox(&a.session, Some(&r.room), None, None).unwrap();
         assert_eq!(hist[0].body, body);
         // Past the cap the sender gets an error, not a silent cut.
         let big = serde_json::to_vec(&Request::Send(msg(
