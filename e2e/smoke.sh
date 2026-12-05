@@ -436,6 +436,8 @@ s5 setup --global
 check "global setup wires the user-level Codex hooks" "$(cat "$CODEX_HOME/hooks.json")" "--vendor codex --stdin"
 absent "global setup takes this project's Codex hooks out" "$(cat "$proj5/.codex/hooks.json" 2>/dev/null)" "--vendor codex --stdin"
 s5 uninstall --global
+absent "global uninstall clears the user-level AGENTS.md" "$(cat "$CODEX_HOME/AGENTS.md" 2>/dev/null)" "marrow:begin"
+check "global uninstall leaves the project's AGENTS.md alone" "$(cat "$proj5/AGENTS.md")" "marrow:begin"
 
 echo "==> Bare invocation: getting-started banner"
 check "marrow with no args points to setup" "$("$marrow")" "marrow setup"

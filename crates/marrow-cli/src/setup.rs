@@ -984,11 +984,11 @@ pub fn uninstall(
     } else {
         Some(root.join(".codex"))
     };
-    let mut guides = vec![
-        (claude_md, "CLAUDE.md".to_string()),
-        (root.join("AGENTS.md"), "AGENTS.md".to_string()),
-    ];
-    if let Some(dir) = codex_dir.as_deref().filter(|_| global) {
+    // Each scope clears its own guidance: a global uninstall leaves this project's AGENTS.md alone.
+    let mut guides = vec![(claude_md, "CLAUDE.md".to_string())];
+    if !global {
+        guides.push((root.join("AGENTS.md"), "AGENTS.md".to_string()));
+    } else if let Some(dir) = codex_dir.as_deref() {
         let label = format!("{}/AGENTS.md", codex_home_label(dir));
         guides.push((dir.join("AGENTS.md"), label));
     }
