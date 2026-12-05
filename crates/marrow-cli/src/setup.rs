@@ -292,6 +292,12 @@ fn has_marrow_hooks(claude_dir: &Path) -> bool {
         })
 }
 
+/// Was `marrow setup --global` run on this user-level directory? Setup stamps its version there;
+/// installs older than the stamp are known by their hooks.
+fn global_installed(base: &Path) -> bool {
+    base.join(".marrow-version").is_file() || has_marrow_hooks(base)
+}
+
 /// Is the Marrow plugin enabled here (`"enabledPlugins": {"marrow@…": true}`)? The plugin ships
 /// its own hooks and MCP server, so anything setup registers on top of it runs twice.
 fn plugin_enabled(claude_dir: &Path) -> bool {
@@ -1339,8 +1345,19 @@ pub fn upgrade(out: &mut impl Write) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    writeln!(out, "\nRefreshing hooks and MCP...").ok();
-    let _ = Command::new("marrow").args(["setup", "--global"]).status();
+    // Only a global install is refreshed here: `setup --global` on a project-only user would wire
+    // every project on the machine and leave the wired ones running each hook twice.
+    if global_base().is_ok_and(|(base, _)| global_installed(&base)) {
+        writeln!(out, "\nRefreshing hooks and MCP...").ok();
+        let _ = Command::new("marrow").args(["setup", "--global"]).status();
+    } else {
+        writeln!(
+            out,
+            "\nMarrow is set up per project here, so no hooks were changed. Run `marrow setup` in each\n\
+             project that uses it to refresh its hooks and MCP."
+        )
+        .ok();
+    }
     writeln!(
         out,
         "\nUpgraded. Restart Claude Code to load the new version."
@@ -2034,6 +2051,42 @@ mod tests {
         ] {
             assert_eq!(ours, plugins, "the plugin ships the same hook scripts");
         }
+    }
+
+    #[test]
+    fn upgrade_refreshes_global_only_where_global_was_set_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("home/.claude");
+        let project = dir.path().join("proj/.claude");
+        let mut out = Vec::new();
+        // A project-only user: nothing of Marrow's at user level.
+        install(
+            &project,
+            &dir.path().join("proj/CLAUDE.md"),
+            None,
+            "",
+            ".claude",
+            "$CLAUDE_PROJECT_DIR/.claude/hooks",
+            None,
+            &mut out,
+        )
+        .unwrap();
+        assert!(!global_installed(&global));
+        install(
+            &global,
+            &global.join("CLAUDE.md"),
+            None,
+            "",
+            "~/.claude",
+            &global.join("hooks").to_string_lossy(),
+            None,
+            &mut out,
+        )
+        .unwrap();
+        assert!(global_installed(&global));
+        // Wired before setup stamped a version: the hooks alone say so.
+        fs::remove_file(global.join(".marrow-version")).unwrap();
+        assert!(global_installed(&global));
     }
 
     #[test]
