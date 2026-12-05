@@ -2388,6 +2388,14 @@ mod tests {
             ))
             .unwrap();
         assert!(jobs.is_empty() && r.deliveries.is_empty(), "{r:?}");
+        // Nor is it "away" from that room once its window closes.
+        t.d.handle(Request::Unregister {
+            session: b.session.clone(),
+        });
+        let (r, _) =
+            t.d.send(in_room(&a.session, &q.room, "Does it need a backfill"))
+                .unwrap();
+        assert!(r.deliveries.is_empty(), "{r:?}");
     }
 
     /// X asked as `codex-p` and its window closed. A new window must not become `codex-p`:

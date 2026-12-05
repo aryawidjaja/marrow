@@ -412,6 +412,12 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
             external_id=?6, wake=?7, wake_path=?8, last_seen=?10",
         params![session, vendor, label, a.project, a.agent_pid, a.external_id, wake, wp, registered_at, now],
     )?;
+    // Rooms of a project it has left: it can neither read nor answer them from here.
+    tx.execute(
+        "DELETE FROM room_members WHERE session = ?1
+         AND room IN (SELECT room FROM rooms WHERE project <> ?2)",
+        params![session, a.project],
+    )?;
     tx.execute(
         "UPDATE room_members SET label = ?2 WHERE session = ?1",
         params![session, label],
