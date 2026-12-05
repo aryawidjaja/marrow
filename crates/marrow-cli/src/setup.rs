@@ -1012,8 +1012,13 @@ pub fn uninstall(
 
     let mut mcp_removed = false;
     // Unit tests call this function directly and must never unregister the developer's own server.
+    // The user-scope server is the global install's when there is one: taking it from here would
+    // break Marrow in every other project.
+    let keep_user = !global && claude_home().is_some_and(|d| d != base && global_installed(&d));
     let scopes: &[&str] = if cfg!(test) {
         &[]
+    } else if keep_user {
+        &["local", "project"]
     } else {
         &["local", "project", "user"]
     };
@@ -1027,6 +1032,13 @@ pub fn uninstall(
         }
     }
     report(out, "mcp", mcp_removed, "claude mcp remove marrow");
+    if keep_user {
+        writeln!(
+            out,
+            "  mcp         -> kept: the user-scope server (your global setup uses it)"
+        )
+        .ok();
+    }
 
     let mut codex_removed = false;
     let mut codex_hooks_removed = false;

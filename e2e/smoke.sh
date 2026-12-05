@@ -438,6 +438,12 @@ absent "global setup takes this project's Codex hooks out" "$(cat "$proj5/.codex
 s5 uninstall --global
 absent "global uninstall clears the user-level AGENTS.md" "$(cat "$CODEX_HOME/AGENTS.md" 2>/dev/null)" "marrow:begin"
 check "global uninstall leaves the project's AGENTS.md alone" "$(cat "$proj5/AGENTS.md")" "marrow:begin"
+s5 setup --global
+: > "$stub_log"
+s5 uninstall
+check "project uninstall drops its own MCP registration" "$(cat "$stub_log")" "claude mcp remove marrow -s project"
+absent "project uninstall keeps the global MCP server" "$(cat "$stub_log")" "claude mcp remove marrow -s user"
+s5 uninstall --global
 
 echo "==> Bare invocation: getting-started banner"
 check "marrow with no args points to setup" "$("$marrow")" "marrow setup"
