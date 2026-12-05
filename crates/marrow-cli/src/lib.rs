@@ -1339,7 +1339,12 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             }
             let mut text = messaging::turn_notice(&project, vendor, ext).unwrap_or_default();
             if let Ok(store) = Store::open(&cli.root) {
-                text.push_str(&watch_report(&store, &session)?);
+                match watch_report(&store, &session) {
+                    Ok(report) => text.push_str(&report),
+                    // The notice is past its watermark: print it, or its messages are lost.
+                    Err(e) if text.is_empty() => return Err(e),
+                    Err(_) => {}
+                }
             }
             if stdin && !text.is_empty() {
                 let j = json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}});

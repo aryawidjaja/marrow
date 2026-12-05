@@ -195,6 +195,28 @@ fn an_agents_shell_and_hooks_speak_and_read_as_that_agent() {
         assert!(history.contains(said), "{history}");
     }
 
+    // A broken activity ledger must not cost the reader its mail: the notice is still printed.
+    in_thread(
+        "thread-b",
+        &[
+            "send",
+            "--to",
+            "codex-marrow",
+            "--later",
+            "Ledger or not, read me",
+        ],
+    );
+    let ledger = root.join(".marrow/episodic/log.jsonl");
+    let _ = std::fs::remove_file(&ledger);
+    std::fs::create_dir_all(&ledger).unwrap();
+    assert!(marrow_store::Store::open(root)
+        .unwrap()
+        .activity(1)
+        .is_err());
+    let seen = watch("thread-a");
+    assert!(seen.contains("Ledger or not, read me"), "{seen}");
+    std::fs::remove_dir(&ledger).unwrap();
+
     stop_tx.write_all(b"x").unwrap();
     srv.join().unwrap();
     let _ = app_server.kill();
