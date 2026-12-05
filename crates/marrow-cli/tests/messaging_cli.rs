@@ -164,6 +164,14 @@ fn an_agents_shell_and_hooks_speak_and_read_as_that_agent() {
         "{seen:?}"
     );
     assert_eq!(watch("thread-a"), "", "shown once");
+    // A person reading that room at a terminal gets no escape sequences either.
+    let evil_room = sent.split_whitespace().nth(3).unwrap();
+    let history = marrow(root, &["inbox", "--room", evil_room.trim_end_matches(':')]);
+    assert!(history.contains("> When free: rebase?"), "{history}");
+    assert!(
+        !history.chars().any(|c| c != '\n' && c.is_control()),
+        "{history:?}"
+    );
     assert_eq!(pushes().len(), 2, "and never pushed as well");
 
     // A window the daemon has not met yet sends from its shell: it is a Codex session of its

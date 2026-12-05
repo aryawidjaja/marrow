@@ -173,7 +173,7 @@ fn two_sessions_talk_through_mcp() {
 
     // Room history and the room list.
     let hist = call(root, "mem_inbox", json!({"room": room}));
-    assert!(hist.contains("claude-marrow (ack): Thanks!"), "{hist}");
+    assert!(hist.contains("claude-marrow (ack):\n> Thanks!"), "{hist}");
     let rooms = call(root, "mem_rooms", json!({}));
     assert!(rooms.contains(&format!("{room} [parser]")), "{rooms}");
 

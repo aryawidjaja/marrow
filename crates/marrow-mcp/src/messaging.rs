@@ -619,15 +619,6 @@ pub fn index_line(m: &Message, max: usize) -> String {
     )
 }
 
-/// A body for a room's full history: its lines kept, other control characters (escapes, NUL,
-/// carriage returns) dropped.
-fn clean_body(body: &str) -> String {
-    body.trim()
-        .chars()
-        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
-        .collect()
-}
-
 fn messages(r: Response) -> Result<Vec<Message>, Fail> {
     match r {
         Response::Messages(m) => Ok(m),
@@ -644,12 +635,13 @@ fn inbox(me: &SessionInfo, args: &Value) -> Result<String, Fail> {
         })?)?;
         let mut out = format!("room {room}: {} message(s)\n", msgs.len());
         for m in &msgs {
+            // Quoted as a wake quotes it: only a `#id` line is a message's header.
             out.push_str(&format!(
-                "#{} {}{}: {}\n",
+                "#{} {}{}:\n{}\n",
                 m.id,
                 marrow_daemon::wake::one_line(&m.from_label),
                 flags(m),
-                clean_body(&m.body)
+                marrow_daemon::wake::quote(&m.body)
             ));
         }
         return Ok(out);

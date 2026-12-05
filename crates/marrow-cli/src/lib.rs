@@ -1860,7 +1860,16 @@ fn daemon_inbox(root: &std::path::Path, room: Option<&str>) -> Option<String> {
         Ok(Response::Rooms(r)) => messaging::render_rooms(&r),
         Ok(Response::Messages(m)) => m
             .iter()
-            .map(|m| format!("#{} {:>10}: {}\n", m.id, m.from_label, m.body.trim()))
+            .map(|m| {
+                use marrow_daemon::wake::{one_line, quote};
+                // Bodies are untrusted: no escape sequences reach the terminal.
+                format!(
+                    "#{} {}:\n{}\n",
+                    m.id,
+                    one_line(&m.from_label),
+                    quote(&m.body)
+                )
+            })
             .collect(),
         Ok(r) => format!("unexpected daemon reply: {r:?}\n"),
     })
