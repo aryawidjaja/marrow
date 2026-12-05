@@ -424,13 +424,17 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
     // $CLAUDE_PROJECT_DIR; global setup must point at the absolute ~/.claude/hooks so every project
     // fires the globally-installed scripts (not a per-project copy that may not exist). Setup run
     // in the home directory writes that same user-level file, so it gets the absolute path too.
+    // Created first: a directory that does not exist yet cannot be resolved through a symlink.
+    let _ = fs::create_dir_all(&base);
     let at_user_level = user_dir.as_deref().is_some_and(|d| same_dir(d, &base));
     let settings_hook_dir = if global || at_user_level {
         base.join("hooks").to_string_lossy().into_owned()
     } else {
         "$CLAUDE_PROJECT_DIR/.claude/hooks".to_string()
     };
-    let plugin = plugin_enabled(&project_dir) || user_dir.as_deref().is_some_and(plugin_enabled);
+    // A plugin enabled in this project only covers this project, not what a global setup is for.
+    let plugin = (!global && plugin_enabled(&project_dir))
+        || user_dir.as_deref().is_some_and(plugin_enabled);
     let hooks_elsewhere = if plugin {
         Some("the Marrow plugin")
     } else if !global
@@ -519,8 +523,7 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
                 .ok();
             }
         } else if !has_block(&project_md)
-            && user_dir
-                .is_some_and(|d| !same_dir(&d, &codex_dir) && has_block(&d.join("AGENTS.md")))
+            && user_dir.is_some_and(|d| has_block(&d.join("AGENTS.md")))
         {
             // Codex reads the global and the project AGENTS.md together: one copy is enough.
             writeln!(out, "  codex guide -> provided by your global setup").ok();

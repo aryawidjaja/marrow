@@ -450,7 +450,19 @@ check "global setup run from home keeps the Codex hooks" "$(cat "$CODEX_HOME/hoo
 check "global setup run from home keeps the Claude hooks" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "marrow-bootstrap.sh"
 (cd "$HOME" && "$marrow" setup > /dev/null 2>&1 || true)
 check "project setup run from home keeps the global hooks" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "$CLAUDE_CONFIG_DIR/hooks/marrow-bootstrap.sh"
+absent "project setup run from home does not repeat the global Codex guide" "$(cat "$HOME/AGENTS.md" 2>/dev/null)" "marrow:begin"
 (cd "$HOME" && "$marrow" uninstall --global > /dev/null 2>&1 || true)
+# A first setup in home, before ~/.claude exists, reached by a path spelled through a symlink.
+rm -rf "$CLAUDE_CONFIG_DIR"
+(cd "$HOME" && "$marrow" setup > /dev/null 2>&1 || true)
+check "a first setup in home writes absolute hook paths" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "$CLAUDE_CONFIG_DIR/hooks/marrow-bootstrap.sh"
+(cd "$HOME" && "$marrow" uninstall > /dev/null 2>&1 || true)
+# The plugin enabled in one project only does not cover the others: global hooks still go in.
+printf '{"enabledPlugins":{"marrow@marrow":true}}' > "$proj5/.claude/settings.json"
+s5 setup --global
+check "global setup from a plugin project still wires the user-level hooks" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "marrow-bootstrap.sh"
+s5 uninstall --global
+rm -f "$proj5/.claude/settings.json"
 # Global files setup cannot merge into: the project's hooks are then the only ones, so they stay.
 s5 setup
 mkdir -p "$CODEX_HOME" "$CLAUDE_CONFIG_DIR"
