@@ -385,9 +385,8 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         (None, Some(s)) => (s.clone(), now),
         (None, None) => (format!("s_{}", ulid::Ulid::new()), now),
     };
-    if back_session.is_some() {
-        tx.execute("DELETE FROM retired WHERE session = ?1", params![session])?;
-    }
+    // Back from retirement, or found dead above and retired a moment ago by `presence`.
+    tx.execute("DELETE FROM retired WHERE session = ?1", params![session])?;
     tx.execute(
         "INSERT INTO sessions (session, vendor, label, project, agent_pid, external_id, wake, wake_path, registered_at, last_seen)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -689,6 +688,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// Its old row had expired but was not swept yet: registering finds it dead, retires it and
+    /// brings it straight back. It must not be left both live and retired.
+    #[test]
+    fn a_session_back_before_the_sweep_is_not_left_retired() {
+        let (_t, mut c) = db();
+        let a = register(&mut c, args(Vendor::Codex, Some("A"), None), 0).unwrap();
+        let late = PIDLESS_TTL_SECS + 1;
+        let back = register(&mut c, args(Vendor::Codex, Some("A"), None), late).unwrap();
+        assert_eq!((&back.session, &back.label), (&a.session, &a.label));
+        let left: i64 = c
+            .query_row("SELECT COUNT(*) FROM retired", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     /// The app-server pid never dies, so it cannot keep a Codex session alive on its own.
