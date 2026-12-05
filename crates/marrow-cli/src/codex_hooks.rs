@@ -76,7 +76,7 @@ pub fn install(
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(|h| std::path::PathBuf::from(h).join(".codex"))
         });
-    if let Some(user) = user.filter(|u| u.as_path() != codex_dir) {
+    if let Some(user) = user.filter(|u| !crate::setup::same_dir(u, codex_dir)) {
         let global = std::fs::read_to_string(user.join("hooks.json")).unwrap_or_default();
         if global.contains(MARKER) {
             writeln!(out, "  codex hooks -> provided by your global setup").ok();

@@ -444,6 +444,13 @@ s5 uninstall
 check "project uninstall drops its own MCP registration" "$(cat "$stub_log")" "claude mcp remove marrow -s project"
 absent "project uninstall keeps the global MCP server" "$(cat "$stub_log")" "claude mcp remove marrow -s user"
 s5 uninstall --global
+# Home is a project root too: setup run from there must keep the global hooks it finds or installs.
+(cd "$HOME" && "$marrow" setup --global > /dev/null 2>&1 || true)
+check "global setup run from home keeps the Codex hooks" "$(cat "$CODEX_HOME/hooks.json" 2>/dev/null)" "--vendor codex --stdin"
+check "global setup run from home keeps the Claude hooks" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "marrow-bootstrap.sh"
+(cd "$HOME" && "$marrow" setup > /dev/null 2>&1 || true)
+check "project setup run from home keeps the global hooks" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "$CLAUDE_CONFIG_DIR/hooks/marrow-bootstrap.sh"
+(cd "$HOME" && "$marrow" uninstall --global > /dev/null 2>&1 || true)
 
 echo "==> Bare invocation: getting-started banner"
 check "marrow with no args points to setup" "$("$marrow")" "marrow setup"

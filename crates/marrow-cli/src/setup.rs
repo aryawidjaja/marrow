@@ -275,6 +275,12 @@ fn global_base() -> Result<(PathBuf, String), String> {
     Ok((base, label))
 }
 
+/// Are these the same directory? `--root .` run from home and a symlinked home both spell
+/// `~/.claude` differently from the user-level path.
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 fn read_settings(claude_dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).ok()?).ok()
 }
@@ -392,6 +398,7 @@ fn is_marrow_group(group: &serde_json::Value) -> bool {
 /// Run `marrow setup`. Without `global`, it wires this project's `.claude`; with `global`, it wires
 /// the user-level `~/.claude` so every project is hands-free.
 pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String> {
+    let root = &std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
     let bin_dir = current_bin_dir();
 
     // Where Claude Code config lives, and which CLAUDE.md gets the guidance block.
@@ -408,27 +415,28 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         )
     };
 
-    // The hook path written into settings.json. Project setup uses the project-relative
-    // $CLAUDE_PROJECT_DIR; global setup must point at the absolute ~/.claude/hooks so every project
-    // fires the globally-installed scripts (not a per-project copy that may not exist).
-    let settings_hook_dir = if global {
-        base.join("hooks").to_string_lossy().into_owned()
-    } else {
-        "$CLAUDE_PROJECT_DIR/.claude/hooks".to_string()
-    };
-
     // Every hook must run exactly once per event, or the briefing is injected twice and every edit
     // is recorded twice. Claude Code runs user, project and plugin hooks together, so register
     // them at one level only: the plugin if it is enabled, else the global install, else here.
     let project_dir = root.join(".claude");
     let user_dir = claude_home();
+    // The hook path written into settings.json. Project setup uses the project-relative
+    // $CLAUDE_PROJECT_DIR; global setup must point at the absolute ~/.claude/hooks so every project
+    // fires the globally-installed scripts (not a per-project copy that may not exist). Setup run
+    // in the home directory writes that same user-level file, so it gets the absolute path too.
+    let at_user_level = user_dir.as_deref().is_some_and(|d| same_dir(d, &base));
+    let settings_hook_dir = if global || at_user_level {
+        base.join("hooks").to_string_lossy().into_owned()
+    } else {
+        "$CLAUDE_PROJECT_DIR/.claude/hooks".to_string()
+    };
     let plugin = plugin_enabled(&project_dir) || user_dir.as_deref().is_some_and(plugin_enabled);
     let hooks_elsewhere = if plugin {
         Some("the Marrow plugin")
     } else if !global
         && user_dir
             .as_deref()
-            .is_some_and(|d| d != project_dir && has_marrow_hooks(d))
+            .is_some_and(|d| !same_dir(d, &project_dir) && has_marrow_hooks(d))
     {
         Some("your global setup")
     } else {
@@ -445,7 +453,7 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         hooks_elsewhere,
         out,
     )?;
-    if global && base != project_dir && drop_marrow_hooks(&project_dir) {
+    if global && !same_dir(&base, &project_dir) && drop_marrow_hooks(&project_dir) {
         writeln!(
             out,
             "  settings    -> removed this project's own Marrow hooks from .claude/settings.json (the global ones cover it)"
@@ -483,7 +491,10 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         register_codex_mcp(&bin_dir, &codex_dir, &codex_label, out)?;
         crate::codex_hooks::install(&codex_dir, &bin_dir, &codex_label, out)?;
         let project_codex = root.join(".codex");
-        if global && codex_dir != project_codex && crate::codex_hooks::uninstall(&project_codex)? {
+        if global
+            && !same_dir(&codex_dir, &project_codex)
+            && crate::codex_hooks::uninstall(&project_codex)?
+        {
             writeln!(
                 out,
                 "  codex hooks -> removed this project's own Marrow hooks from .codex/hooks.json (the global ones cover it)"
@@ -502,7 +513,8 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
                 .ok();
             }
         } else if !has_block(&project_md)
-            && user_dir.is_some_and(|d| d != codex_dir && has_block(&d.join("AGENTS.md")))
+            && user_dir
+                .is_some_and(|d| !same_dir(&d, &codex_dir) && has_block(&d.join("AGENTS.md")))
         {
             // Codex reads the global and the project AGENTS.md together: one copy is enough.
             writeln!(out, "  codex guide -> provided by your global setup").ok();
@@ -912,6 +924,7 @@ pub fn uninstall(
     purge: bool,
     out: &mut impl Write,
 ) -> Result<(), String> {
+    let root = &std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
     let (base, claude_md, label) = if global {
         let (base, label) = global_base()?;
         let claude_md = base.join("CLAUDE.md");
@@ -1014,7 +1027,8 @@ pub fn uninstall(
     // Unit tests call this function directly and must never unregister the developer's own server.
     // The user-scope server is the global install's when there is one: taking it from here would
     // break Marrow in every other project.
-    let keep_user = !global && claude_home().is_some_and(|d| d != base && global_installed(&d));
+    let keep_user =
+        !global && claude_home().is_some_and(|d| !same_dir(&d, &base) && global_installed(&d));
     let scopes: &[&str] = if cfg!(test) {
         &[]
     } else if keep_user {
