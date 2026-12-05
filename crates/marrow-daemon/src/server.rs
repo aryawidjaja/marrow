@@ -506,9 +506,25 @@ impl Daemon {
                     .optional()
                     .map_err(db_err)?;
                 match p {
-                    Some(p) if p == r.project => id,
+                    Some(p) if p == r.project => {}
                     _ => return Err(format!("unknown room `{id}` in this project")),
                 }
+                // An agent speaks only in rooms it is in: posting makes it a member, wakes the
+                // room and opens its history. The person may post anywhere, and a relayed
+                // sender's room was vetted on the way in (`relay_in`).
+                let member = human
+                    || r.from.starts_with(crate::relay::PSEUDO_PREFIX)
+                    || tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM room_members WHERE room = ?1 AND session = ?2)",
+                            params![id, r.from],
+                            |x| x.get(0),
+                        )
+                        .map_err(db_err)?;
+                if !member {
+                    return Err(format!("not a member of room `{id}`"));
+                }
+                id
             }
             None => {
                 // Topics reach other agents' prompts: one flat short line, no control characters.
@@ -2345,6 +2361,41 @@ mod tests {
             std::slice::from_ref(&a.session),
             "its follow-up wakes"
         );
+    }
+
+    /// Knowing a room's id, or the id of a message in it, is not an invitation: posting there
+    /// would make the sender a member, wake the room and open its history.
+    #[test]
+    fn an_agent_cannot_post_into_a_room_it_is_not_in() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
+        let c = reg(&t.d, Vendor::Codex, "c", sock("c"));
+        let (q, _) =
+            t.d.send(msg(&a.session, &[&b.session], "private plan"))
+                .unwrap();
+        assert!(t
+            .d
+            .send(in_room(&c.session, &q.room, "What plan is this"))
+            .is_err());
+        let mut reply = msg(&c.session, &[], "What plan is this");
+        reply.in_reply_to = Some(q.msg_id);
+        assert!(t.d.send(reply).is_err());
+        let mut named = msg(
+            &c.session,
+            &[&format!("room:{}", q.room)],
+            "What plan is this",
+        );
+        named.expects_reply = false;
+        assert!(t.d.send(named).is_err());
+        assert!(t.d.inbox(&c.session, Some(&q.room), None).is_err());
+        // Members, and the person at the dashboard or CLI, still can.
+        assert!(t
+            .d
+            .send(in_room(&b.session, &q.room, "Looks right"))
+            .is_ok());
+        let (r, jobs) = t.d.send(in_room("human", &q.room, "Go ahead")).unwrap();
+        assert_eq!((r.room, jobs.len()), (q.room, 2));
     }
 
     /// A member that re-registered under another project cannot read or answer its old room:
