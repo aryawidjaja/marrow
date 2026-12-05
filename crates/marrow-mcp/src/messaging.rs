@@ -65,7 +65,7 @@ pub fn definitions() -> Vec<Value> {
             },
             "required": ["room", "body"]
         })),
-        def("mem_inbox", "Unread messages addressed to you: one line each, bodies cut at 300 chars. Pass `room` for that room's full history. Pass ack=true once you have handled them.", json!({
+        def("mem_inbox", "Unread messages addressed to you: one line each, bodies cut at 300 chars. Pass `room` for that room's full history, or ack=true once you have handled them.", json!({
             "type": "object",
             "properties": {
                 "room": {"type": "string"},
@@ -643,6 +643,11 @@ fn inbox(me: &SessionInfo, args: &Value) -> Result<String, Fail> {
                 flags(m),
                 marrow_daemon::wake::quote(&m.body)
             ));
+        }
+        // The read cursor is one per session: moving it to this room's newest message would
+        // mark unread mail in other rooms read without it ever being listed.
+        if b(args, "ack", false) {
+            out.push_str("nothing acked: ack=true works without `room` only.\n");
         }
         return Ok(out);
     }

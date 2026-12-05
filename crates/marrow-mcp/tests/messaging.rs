@@ -174,6 +174,9 @@ fn two_sessions_talk_through_mcp() {
     // Room history and the room list.
     let hist = call(root, "mem_inbox", json!({"room": room}));
     assert!(hist.contains("claude-marrow (ack):\n> Thanks!"), "{hist}");
+    // The read cursor is one per session, not per room: a room read says it acked nothing.
+    let hist = call(root, "mem_inbox", json!({"room": room, "ack": true}));
+    assert!(hist.contains("nothing acked"), "{hist}");
     let rooms = call(root, "mem_rooms", json!({}));
     assert!(rooms.contains(&format!("{room} [parser]")), "{rooms}");
 
