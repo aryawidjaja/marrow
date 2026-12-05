@@ -34,7 +34,7 @@ stamp="$(cat "$(dirname "$0")/../.marrow-version" 2>/dev/null || cat "$HOME/.cla
 if [ -n "$ver" ] && [ -n "$stamp" ] && [ "$ver" != "$stamp" ]; then
   brief="$brief
 
-[marrow] binary is v$ver but this project was wired on v$stamp — run \`marrow upgrade\` (or \`marrow setup --global\`) and restart to refresh hooks + MCP."
+[marrow] binary is v$ver but this project was wired on v$stamp — run \`marrow setup --global\` (or \`marrow setup\` in a project wired on its own) and restart to refresh hooks + MCP."
 fi
 
 if command -v jq >/dev/null 2>&1; then
