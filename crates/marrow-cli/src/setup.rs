@@ -133,7 +133,8 @@ fn codex_server_block(bin_dir: &str) -> String {
     let cmd = if bin_dir.is_empty() {
         "marrow-mcp".to_string()
     } else {
-        format!("{bin_dir}/marrow-mcp")
+        // A Windows `\` would start an escape inside the TOML string and void the whole file.
+        format!("{bin_dir}/marrow-mcp").replace('\\', "/")
     };
     format!("[mcp_servers.marrow]\ncommand = \"{cmd}\"\nargs = [\"--root\", \".\"]\n")
 }
@@ -1910,6 +1911,16 @@ mod tests {
                 .unwrap_or_default();
             assert!(command.contains("marrow-release.sh"), "{registration}");
         }
+    }
+
+    #[test]
+    fn codex_config_takes_a_windows_path() {
+        // A backslash starts an escape in a TOML basic string: `\U` made Codex reject the whole file.
+        let block = codex_server_block(r"C:\Users\me\.cargo\bin");
+        assert!(
+            block.contains("command = \"C:/Users/me/.cargo/bin/marrow-mcp\""),
+            "{block}"
+        );
     }
 
     #[test]
