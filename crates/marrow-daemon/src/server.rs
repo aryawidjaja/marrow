@@ -2328,6 +2328,28 @@ mod tests {
         );
     }
 
+    /// X asked as `codex-p` and its window closed. A new window must not become `codex-p`:
+    /// the answer addressed to that label would reach a stranger, and X would return renamed.
+    #[test]
+    fn the_label_of_an_away_member_is_not_given_to_a_newcomer() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let x = reg(&t.d, Vendor::Codex, "thread-x", sock("x"));
+        t.d.send(msg(&x.session, &[&a.label], "Is the schema final"))
+            .unwrap();
+        t.d.handle(Request::Unregister {
+            session: x.session.clone(),
+        });
+        let y = reg(&t.d, Vendor::Codex, "thread-y", sock("y"));
+        assert_ne!(y.label, x.label);
+        assert!(t
+            .d
+            .send(msg(&a.session, &[&x.label], "Yes, frozen since Tuesday"))
+            .is_err());
+        let back = reg(&t.d, Vendor::Codex, "thread-x", sock("x"));
+        assert_eq!((&back.session, &back.label), (&x.session, &x.label));
+    }
+
     #[test]
     fn a_room_everyone_closed_stays_closed_when_a_member_comes_back() {
         let t = daemon(Limits::default());

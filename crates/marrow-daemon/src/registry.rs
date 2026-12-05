@@ -282,7 +282,8 @@ fn clean_label(l: &str, prefix: &str, slug: &str) -> Option<String> {
     (!mid.is_empty()).then(|| compose(prefix, mid, slug))
 }
 
-/// First free label among live sessions of the project: `base`, else `<base>-2`, `-3`…
+/// First free label among the project's sessions (live, or away from a room): `base`, else
+/// `<base>-2`, `-3`…
 fn pick_label(taken: &[String], base: String) -> String {
     let free = |l: &str| !taken.iter().any(|t| t.eq_ignore_ascii_case(l));
     if free(&base) {
@@ -345,7 +346,7 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         _ => None,
     };
     // A project change is a new identity in that project's namespace; keep the id, re-label.
-    let taken: Vec<String> = presence(&tx, &a.project, now)?
+    let mut taken: Vec<String> = presence(&tx, &a.project, now)?
         .into_iter()
         .filter(|s| {
             existing
@@ -355,6 +356,23 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         })
         .map(|s| s.label)
         .collect();
+    // A member that is away is still known by its label in its rooms here: a newcomer taking it
+    // would get the mail addressed to it, and it would come back renamed.
+    {
+        let me = existing
+            .as_ref()
+            .map(|e| &e.session)
+            .or(back.as_ref().map(|b| &b.0));
+        let mut st = tx.prepare(
+            "SELECT label FROM retired WHERE session IS NOT ?2 AND session IN
+                (SELECT m.session FROM room_members m JOIN rooms r ON r.room = m.room
+                 WHERE r.project = ?1)",
+        )?;
+        let rows = st.query_map(params![a.project, me], |r| r.get(0))?;
+        for l in rows {
+            taken.push(l?);
+        }
+    }
     let (prefix, slug) = (default_prefix(a.vendor), project_slug(&a.project));
     let asked = a
         .label
