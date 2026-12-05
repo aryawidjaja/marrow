@@ -2470,6 +2470,25 @@ mod tests {
         assert_eq!((&back.session, &back.label), (&x.session, &x.label));
     }
 
+    /// The reservation lasts while the away member's conversation is live, not for the rooms'
+    /// whole retention: new windows would otherwise climb to `-3`, `-4`… day after day.
+    #[test]
+    fn a_quiet_away_members_label_is_free_again() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let x = reg(&t.d, Vendor::Codex, "thread-x", sock("x"));
+        t.d.send(msg(&x.session, &[&a.label], "Is the schema final"))
+            .unwrap();
+        t.d.handle(Request::Unregister {
+            session: x.session.clone(),
+        });
+        t.d.conn()
+            .execute("UPDATE messages SET ts = ts - 7200", [])
+            .unwrap();
+        let y = reg(&t.d, Vendor::Codex, "thread-y", sock("y"));
+        assert_eq!(y.label, x.label);
+    }
+
     #[test]
     fn a_room_everyone_closed_stays_closed_when_a_member_comes_back() {
         let t = daemon(Limits::default());

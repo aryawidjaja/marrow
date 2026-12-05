@@ -371,9 +371,12 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         let mut st = tx.prepare(
             "SELECT label FROM retired WHERE session IS NOT ?2 AND session IN
                 (SELECT m.session FROM room_members m JOIN rooms r ON r.room = m.room
-                 WHERE r.project = ?1)",
+                 WHERE r.project = ?1
+                   AND EXISTS (SELECT 1 FROM messages x WHERE x.room = r.room AND x.ts >= ?3))",
         )?;
-        let rows = st.query_map(params![a.project, me], |r| r.get(0))?;
+        // Only while its conversation is live (a message in the last hour): an answer may still be
+        // addressed to it. Held for the rooms' whole retention, new windows would climb day by day.
+        let rows = st.query_map(params![a.project, me, now - 3600], |r| r.get(0))?;
         for l in rows {
             taken.push(l?);
         }
