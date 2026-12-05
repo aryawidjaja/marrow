@@ -166,11 +166,18 @@ fn register_codex_mcp(
     Ok(())
 }
 
+/// The table a `[name]` header line opens, whatever whitespace or comment follows it.
+fn toml_header(line: &str) -> Option<&str> {
+    let line = line.split('#').next()?.trim();
+    line.strip_prefix('[')?.strip_suffix(']')
+}
+
 /// Replace an existing `[table]` section (header through to the next header, or EOF) with `block`.
 /// Returns `None` when the table isn't there, so the caller can append instead.
 fn replace_toml_table(content: &str, table: &str, block: &str) -> Option<String> {
-    let header = format!("[{table}]");
-    let start = content.lines().position(|l| l.trim() == header)?;
+    let start = content
+        .lines()
+        .position(|l| toml_header(l) == Some(table))?;
     let lines: Vec<&str> = content.lines().collect();
     let end = lines[start + 1..]
         .iter()
@@ -1105,18 +1112,25 @@ fn strip_block(content: &str) -> Option<String> {
     Some(out)
 }
 
-/// `None` when the table isn't there.
+/// Remove `[table]` and its `[table.*]` subtables. `None` when the table isn't there.
 fn remove_toml_table(content: &str, table: &str) -> Option<String> {
-    let header = format!("[{table}]");
-    let lines: Vec<&str> = content.lines().collect();
-    let start = lines.iter().position(|l| l.trim() == header)?;
-    let end = lines[start + 1..]
-        .iter()
-        .position(|l| l.trim_start().starts_with('['))
-        .map(|i| start + 1 + i)
-        .unwrap_or(lines.len());
-    let mut kept: Vec<&str> = lines[..start].to_vec();
-    kept.extend_from_slice(&lines[end..]);
+    let mut kept: Vec<&str> = Vec::new();
+    let (mut found, mut skipping) = (false, false);
+    for line in content.lines() {
+        if line.trim_start().starts_with('[') {
+            skipping = toml_header(line).is_some_and(|h| {
+                h.strip_prefix(table)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            });
+            found |= skipping;
+        }
+        if !skipping {
+            kept.push(line);
+        }
+    }
+    if !found {
+        return None;
+    }
     let joined = kept.join("\n");
     let trimmed = joined.trim();
     Some(if trimmed.is_empty() {
@@ -1973,6 +1987,23 @@ mod tests {
         let stripped = strip_hooks_from(&again).unwrap();
         assert!(stripped.contains("marrow-notes/say-done.sh"), "{stripped}");
         assert!(!stripped.contains("marrow-guard.sh"), "{stripped}");
+    }
+
+    #[test]
+    fn codex_table_edits_tolerate_comments_and_subtables() {
+        let existing = "[mcp_servers.marrow] # memory\ncommand = \"/old/marrow-mcp\"\n\n[mcp_servers.marrow.env]\nMARROW_HOME = \"/x\"\n\n[ui]\ntheme = \"dark\"\n";
+        let block = codex_server_block("/new");
+        let updated = replace_toml_table(existing, "mcp_servers.marrow", &block)
+            .expect("a header with a trailing comment is still the table");
+        assert_eq!(updated.matches("[mcp_servers.marrow]").count(), 1, "{updated}");
+        assert!(updated.contains("/new/marrow-mcp") && !updated.contains("/old/"), "{updated}");
+
+        // Uninstall takes the subtables too: one left behind is a server entry with no command.
+        let removed = remove_toml_table(existing, "mcp_servers.marrow").unwrap();
+        assert_eq!(removed, "[ui]\ntheme = \"dark\"\n");
+        // A neighbour that only shares the prefix is not ours.
+        let neighbour = "[mcp_servers.marrow-notes]\ncommand = \"x\"\n";
+        assert!(remove_toml_table(neighbour, "mcp_servers.marrow").is_none());
     }
 
     #[test]
