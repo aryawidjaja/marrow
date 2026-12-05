@@ -1,8 +1,8 @@
 //! Session registry: register / whoami / presence / labels, with lazy liveness.
 //!
-//! A session is an identity (`s_<ulid>`); its label is only a display name, unique among the live
-//! sessions of one project and ending in the project's name (`claude-marrow`,
-//! `claude-opus-5.5-headmaster-marrow`). Liveness is checked lazily with `kill(pid, 0)` whenever a session is
+//! A session is an identity (`s_<ulid>`); its label is only a display name, unique among one
+//! project's live sessions and its away sessions that are still room members, and ending in the
+//! project's name (`claude-marrow`, `claude-opus-5.5-headmaster-marrow`). Liveness is checked lazily with `kill(pid, 0)` whenever a session is
 //! looked up; dead sessions are removed on access (plus a periodic sweep driven by the server).
 
 use crate::db::{enum_from, enum_str};
