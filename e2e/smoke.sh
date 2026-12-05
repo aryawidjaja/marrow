@@ -464,8 +464,10 @@ check "global setup from a plugin project still wires the user-level hooks" "$(c
 check "global setup from a plugin project says that project may load Marrow twice" "$twice" "may load twice"
 # Nor does it stand in for the user-scope MCP server the other projects use.
 : > "$stub_log"
-s5 setup
+plugin_setup="$("$marrow" --root "$proj5" setup 2>&1 || true)"
 absent "project setup with a project-only plugin keeps the user-scope MCP server" "$(cat "$stub_log")" "claude mcp remove marrow -s user"
+check "project setup with a project-only plugin drops this project's own registration" "$(cat "$stub_log")" "claude mcp remove marrow -s project"
+check "project setup with a project-only plugin warns of a double load" "$plugin_setup" "load twice"
 s5 uninstall
 s5 uninstall --global
 rm -f "$proj5/.claude/settings.json"

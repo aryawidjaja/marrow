@@ -474,7 +474,7 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         // The plugin declares the server itself (`mcpServers` in its plugin.json). A registration left
         // by an earlier setup names the same binary by another path, so Claude Code would not
         // recognise it as a duplicate and would load the tools twice.
-        unregister_mcp();
+        unregister_mcp(&["local", "project", "user"]);
         writeln!(
             out,
             "  mcp         -> provided by the Marrow plugin; setup's own registration removed so it loads once"
@@ -482,9 +482,11 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         .ok();
     } else if plugin {
         // Other projects rely on the user-scope registration: it is neither added nor removed.
+        // This project's own registrations would only load the tools a second time here.
+        unregister_mcp(&["local", "project"]);
         writeln!(
             out,
-            "  mcp         -> provided by the Marrow plugin in this project"
+            "  mcp         -> provided by the Marrow plugin in this project; if Marrow is also registered\n                 for all projects, its tools load twice here: enable the plugin globally instead"
         )
         .ok();
     } else {
@@ -1221,8 +1223,8 @@ const CLAUDE_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// Remove `marrow` from Claude Code's MCP config at every scope. False when the `claude` CLI is
 /// missing or did not answer in time.
-fn unregister_mcp() -> bool {
-    ["local", "project", "user"].into_iter().all(|scope| {
+fn unregister_mcp(scopes: &[&str]) -> bool {
+    scopes.iter().all(|scope| {
         let mut command = Command::new("claude");
         command.args(["mcp", "remove", "marrow", "-s", scope]);
         matches!(
@@ -1244,7 +1246,7 @@ fn register_mcp(bin_dir: &str, out: &mut impl Write) {
     // a local entry) would otherwise shadow the user-scope one with a stale path (e.g. an old cargo
     // build), showing "Failed to connect".
     let timeout = CLAUDE_TIMEOUT;
-    let responsive = unregister_mcp();
+    let responsive = unregister_mcp(&["local", "project", "user"]);
     let mut add = Command::new("claude");
     add.args([
         "mcp", "add", "marrow", "-s", "user", "--", &mcp_bin, "--root", ".",
