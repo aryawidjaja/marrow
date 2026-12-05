@@ -1339,7 +1339,12 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             }
             let mut text = messaging::turn_notice(&project, vendor, ext).unwrap_or_default();
             if let Ok(store) = Store::open(&cli.root) {
-                text.push_str(&watch_report(&store, &session)?);
+                match watch_report(&store, &session) {
+                    Ok(report) => text.push_str(&report),
+                    // The notice is past its watermark: print it, or its messages are lost.
+                    Err(e) if text.is_empty() => return Err(e),
+                    Err(_) => {}
+                }
             }
             if stdin && !text.is_empty() {
                 let j = json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}});
@@ -1847,6 +1852,7 @@ fn daemon_inbox(root: &std::path::Path, room: Option<&str>) -> Option<String> {
             session: "human".into(),
             room: Some(r.into()),
             limit: Some(200),
+            after: None,
         },
         None => Request::Rooms {
             session: None,
@@ -1856,11 +1862,20 @@ fn daemon_inbox(root: &std::path::Path, room: Option<&str>) -> Option<String> {
     };
     Some(match messaging::rpc_ensure(req) {
         Err(messaging::Fail::Unavailable(_)) => return None,
-        Err(messaging::Fail::Daemon(e)) => format!("error: {e}\n"),
+        Err(e) => format!("error: {}\n", e.message()),
         Ok(Response::Rooms(r)) => messaging::render_rooms(&r),
         Ok(Response::Messages(m)) => m
             .iter()
-            .map(|m| format!("#{} {:>10}: {}\n", m.id, m.from_label, m.body.trim()))
+            .map(|m| {
+                use marrow_daemon::wake::{one_line, quote};
+                // Bodies are untrusted: no escape sequences reach the terminal.
+                format!(
+                    "#{} {}:\n{}\n",
+                    m.id,
+                    one_line(&m.from_label),
+                    quote(&m.body)
+                )
+            })
             .collect(),
         Ok(r) => format!("unexpected daemon reply: {r:?}\n"),
     })
@@ -1894,13 +1909,13 @@ fn session_cmd(
                 .map_err(messaging::Fail::message)?;
             writeln!(out, "{} {}", s.label, s.session).ok();
         }
-        SessionCmd::Unregister { session, vendor } => {
+        // `--vendor` is still accepted, but the calling session is found as `marrow send` finds
+        // it: a Codex thread by the id in its environment, any other agent by its process.
+        SessionCmd::Unregister { session, vendor: _ } => {
             let session = match session {
                 Some(s) => s,
                 None => {
-                    let vendor = messaging::vendor_from(&vendor);
-                    let wake = messaging::wake_from_env(vendor, None);
-                    messaging::session(&project, vendor, None, wake, false)
+                    messaging::shell_session(&project)
                         .map_err(messaging::Fail::message)?
                         .session
                 }

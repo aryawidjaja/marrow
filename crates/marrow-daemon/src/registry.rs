@@ -1,8 +1,8 @@
 //! Session registry: register / whoami / presence / labels, with lazy liveness.
 //!
-//! A session is an identity (`s_<ulid>`); its label is only a display name, unique among the live
-//! sessions of one project and ending in the project's name (`claude-marrow`,
-//! `claude-opus-5.5-headmaster-marrow`). Liveness is checked lazily with `kill(pid, 0)` whenever a session is
+//! A session is an identity (`s_<ulid>`); its label is only a display name, unique among one
+//! project's live sessions and its away sessions that are still room members, and ending in the
+//! project's name (`claude-marrow`, `claude-opus-5.5-headmaster-marrow`). Liveness is checked lazily with `kill(pid, 0)` whenever a session is
 //! looked up; dead sessions are removed on access (plus a periodic sweep driven by the server).
 
 use crate::db::{enum_from, enum_str};
@@ -282,7 +282,8 @@ fn clean_label(l: &str, prefix: &str, slug: &str) -> Option<String> {
     (!mid.is_empty()).then(|| compose(prefix, mid, slug))
 }
 
-/// First free label among live sessions of the project: `base`, else `<base>-2`, `-3`…
+/// First free label among the project's sessions (live, or away from a room): `base`, else
+/// `<base>-2`, `-3`…
 fn pick_label(taken: &[String], base: String) -> String {
     let free = |l: &str| !taken.iter().any(|t| t.eq_ignore_ascii_case(l));
     if free(&base) {
@@ -345,7 +346,7 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         _ => None,
     };
     // A project change is a new identity in that project's namespace; keep the id, re-label.
-    let taken: Vec<String> = presence(&tx, &a.project, now)?
+    let mut taken: Vec<String> = presence(&tx, &a.project, now)?
         .into_iter()
         .filter(|s| {
             existing
@@ -355,6 +356,31 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         })
         .map(|s| s.label)
         .collect();
+    // A live session keeps its label unless another live one holds it: the labels reserved
+    // below only limit new picks, or it would be renamed in the middle of a conversation.
+    let unrivalled = existing
+        .as_ref()
+        .is_some_and(|e| !taken.iter().any(|t| t.eq_ignore_ascii_case(&e.label)));
+    // A member that is away is still known by its label in its rooms here: a newcomer taking it
+    // would get the mail addressed to it, and it would come back renamed.
+    {
+        let me = existing
+            .as_ref()
+            .map(|e| &e.session)
+            .or(back.as_ref().map(|b| &b.0));
+        let mut st = tx.prepare(
+            "SELECT label FROM retired WHERE session IS NOT ?2 AND session IN
+                (SELECT m.session FROM room_members m JOIN rooms r ON r.room = m.room
+                 WHERE r.project = ?1
+                   AND EXISTS (SELECT 1 FROM messages x WHERE x.room = r.room AND x.ts >= ?3))",
+        )?;
+        // Only while its conversation is live (a message in the last hour): an answer may still be
+        // addressed to it. Held for the rooms' whole retention, new windows would climb day by day.
+        let rows = st.query_map(params![a.project, me, now - 3600], |r| r.get(0))?;
+        for l in rows {
+            taken.push(l?);
+        }
+    }
     let (prefix, slug) = (default_prefix(a.vendor), project_slug(&a.project));
     let asked = a
         .label
@@ -362,9 +388,13 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         .and_then(|l| clean_label(l, prefix, &slug));
     let keep = existing
         .as_ref()
-        .filter(|e| e.project == a.project && asked.is_none())
-        .map(|e| e.label.clone())
-        .filter(|l| !taken.iter().any(|t| t.eq_ignore_ascii_case(l)));
+        .filter(|e| {
+            let same = asked
+                .as_ref()
+                .is_none_or(|l| l.eq_ignore_ascii_case(&e.label));
+            e.project == a.project && same && unrivalled
+        })
+        .map(|e| e.label.clone());
     let (back_session, back_label) = back.unzip();
     // Its old label names its old project; elsewhere it is labelled afresh.
     // A numbered label (`codex-marrow-4`) is this project's too.
@@ -385,9 +415,8 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         (None, Some(s)) => (s.clone(), now),
         (None, None) => (format!("s_{}", ulid::Ulid::new()), now),
     };
-    if back_session.is_some() {
-        tx.execute("DELETE FROM retired WHERE session = ?1", params![session])?;
-    }
+    // Back from retirement, or found dead above and retired a moment ago by `presence`.
+    tx.execute("DELETE FROM retired WHERE session = ?1", params![session])?;
     tx.execute(
         "INSERT INTO sessions (session, vendor, label, project, agent_pid, external_id, wake, wake_path, registered_at, last_seen)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -468,6 +497,35 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let c = crate::db::open(&t.path().join("d.db")).unwrap();
         (t, c)
+    }
+
+    /// A label reserved for an away member (a 1.0.2 newcomer took it before labels were
+    /// reserved) stops new picks only: the live session that holds it is not renamed.
+    #[test]
+    fn a_live_session_keeps_a_label_an_away_member_also_holds() {
+        let (_t, mut c) = db();
+        let mut named = args(Vendor::Codex, Some("Y"), None);
+        named.label = Some("headmaster".into());
+        let y = register(&mut c, named, 10).unwrap();
+        c.execute_batch(
+            "INSERT INTO rooms (room, project, created_at, last_ts) VALUES ('r_1', '/p', 1, 1);
+             INSERT INTO room_members (room, session, label) VALUES ('r_1', 's_x', 'codex-headmaster-p');
+             INSERT INTO retired VALUES ('codex', 'X', 's_x', 'codex-headmaster-p');",
+        )
+        .unwrap();
+        let again = register(&mut c, args(Vendor::Codex, Some("Y"), None), 20).unwrap();
+        assert_eq!((&again.session, &again.label), (&y.session, &y.label));
+        let mut same = args(Vendor::Codex, Some("Y"), None);
+        same.label = Some("headmaster".into());
+        assert_eq!(register(&mut c, same, 20).unwrap().label, y.label);
+        let new = register(&mut c, args(Vendor::Codex, Some("Z"), None), 20).unwrap();
+        assert_eq!(new.label, "codex-p");
+        let mut dup = args(Vendor::Codex, Some("Z"), None);
+        dup.label = Some("headmaster".into());
+        assert_eq!(
+            register(&mut c, dup, 30).unwrap().label,
+            "codex-headmaster-p-2"
+        );
     }
 
     #[test]
@@ -689,6 +747,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// Its old row had expired but was not swept yet: registering finds it dead, retires it and
+    /// brings it straight back. It must not be left both live and retired.
+    #[test]
+    fn a_session_back_before_the_sweep_is_not_left_retired() {
+        let (_t, mut c) = db();
+        let a = register(&mut c, args(Vendor::Codex, Some("A"), None), 0).unwrap();
+        let late = PIDLESS_TTL_SECS + 1;
+        let back = register(&mut c, args(Vendor::Codex, Some("A"), None), late).unwrap();
+        assert_eq!((&back.session, &back.label), (&a.session, &a.label));
+        let left: i64 = c
+            .query_row("SELECT COUNT(*) FROM retired", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     /// The app-server pid never dies, so it cannot keep a Codex session alive on its own.

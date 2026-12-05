@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "hooks": [
-          { "type": "command", "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-bootstrap.sh" }
+          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-bootstrap.sh\"" }
         ]
       }
     ],
@@ -11,7 +11,7 @@
       {
         "matcher": "Edit|Write|MultiEdit",
         "hooks": [
-          { "type": "command", "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-guard.sh" }
+          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-guard.sh\"" }
         ]
       }
     ],
@@ -19,22 +19,29 @@
       {
         "matcher": "Edit|Write|MultiEdit",
         "hooks": [
-          { "type": "command", "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-progress.sh" }
+          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-progress.sh\"" }
         ]
       }
     ],
     "UserPromptSubmit": [
       {
         "hooks": [
-          { "type": "command", "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-watch.sh" }
+          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-watch.sh\"" }
         ]
       }
     ],
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-release.sh" },
-          { "type": "command", "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-distill.sh" }
+          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-release.sh\"" },
+          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-distill.sh\"" }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-release.sh\"" }
         ]
       }
     ]

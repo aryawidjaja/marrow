@@ -9,8 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Protocol version. Bump on any breaking change; clients refuse a daemon with another major.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Protocol version. Bump on any change an older daemon would get wrong: a client restarts a
+/// daemon that reports a lower one (`client::ensure_running`). 2 added `Inbox.after`.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Which agent product a session runs in.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -105,10 +106,14 @@ pub enum Request {
     },
     Send(SendRequest),
     /// Unread messages for `session`, oldest first. With `room`, that room's history instead.
+    /// `after` starts past that message id without moving the session's cursor (the turn hook's
+    /// watermark), so a reader that is not the agent never acks for it.
     Inbox {
         session: String,
         room: Option<String>,
         limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<i64>,
     },
     /// Mark everything up to and including `until` read for this session (per-session cursor).
     Ack {

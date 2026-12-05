@@ -10,6 +10,15 @@ fn main() {
 
 #[cfg(unix)]
 fn main() {
+    // Read by `client::ensure_running` before it replaces a running daemon with this binary.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!(
+            "marrowd {} protocol {}",
+            env!("CARGO_PKG_VERSION"),
+            marrow_daemon::protocol::PROTOCOL_VERSION
+        );
+        return;
+    }
     std::process::exit(match unix::run() {
         Ok(()) => 0,
         Err(e) => {

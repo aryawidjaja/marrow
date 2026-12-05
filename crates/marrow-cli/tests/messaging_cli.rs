@@ -164,6 +164,14 @@ fn an_agents_shell_and_hooks_speak_and_read_as_that_agent() {
         "{seen:?}"
     );
     assert_eq!(watch("thread-a"), "", "shown once");
+    // A person reading that room at a terminal gets no escape sequences either.
+    let evil_room = sent.split_whitespace().nth(3).unwrap();
+    let history = marrow(root, &["inbox", "--room", evil_room.trim_end_matches(':')]);
+    assert!(history.contains("> When free: rebase?"), "{history}");
+    assert!(
+        !history.chars().any(|c| c != '\n' && c.is_control()),
+        "{history:?}"
+    );
     assert_eq!(pushes().len(), 2, "and never pushed as well");
 
     // A window the daemon has not met yet sends from its shell: it is a Codex session of its
@@ -186,6 +194,51 @@ fn an_agents_shell_and_hooks_speak_and_read_as_that_agent() {
     ] {
         assert!(history.contains(said), "{history}");
     }
+
+    // `session unregister` from a thread's shell forgets that thread, not a session made up
+    // for the occasion.
+    let args = ["session", "unregister", "--vendor", "codex"];
+    assert_eq!(in_thread("thread-c", &args), "unregistered\n");
+    let who = marrow(root, &["who"]);
+    assert!(!who.contains("codex-marrow-3"), "{who}");
+    assert_eq!(who.lines().count(), 2, "{who}");
+
+    // A thread's shell run against another project is still that thread: it must not speak or
+    // unregister there as a session made up on the app-server's pid.
+    let other = &proj.path().join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    std::env::set_var("CODEX_THREAD_ID", "thread-a");
+    for args in [&["send", "--to", "all", "Anyone?"][..], &args] {
+        let mut full = vec!["marrow", "--root", other.to_str().unwrap()];
+        full.extend_from_slice(args);
+        let e = run(Cli::parse_from(full), &mut Vec::new()).expect_err("another project");
+        assert!(e.contains("another project"), "{e}");
+    }
+    std::env::remove_var("CODEX_THREAD_ID");
+    assert!(marrow(other, &["who"]).contains("nobody is live"));
+    assert_eq!(marrow(root, &["who"]).lines().count(), 2);
+
+    // A broken activity ledger must not cost the reader its mail: the notice is still printed.
+    in_thread(
+        "thread-b",
+        &[
+            "send",
+            "--to",
+            "codex-marrow",
+            "--later",
+            "Ledger or not, read me",
+        ],
+    );
+    let ledger = root.join(".marrow/episodic/log.jsonl");
+    let _ = std::fs::remove_file(&ledger);
+    std::fs::create_dir_all(&ledger).unwrap();
+    assert!(marrow_store::Store::open(root)
+        .unwrap()
+        .activity(1)
+        .is_err());
+    let seen = watch("thread-a");
+    assert!(seen.contains("Ledger or not, read me"), "{seen}");
+    std::fs::remove_dir(&ledger).unwrap();
 
     stop_tx.write_all(b"x").unwrap();
     srv.join().unwrap();
