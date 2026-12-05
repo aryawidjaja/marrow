@@ -841,6 +841,16 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
     for _ in 0..8 {
         let msgs = unread(shown)?;
         let full = msgs.len() == NOTICE_WINDOW as usize;
+        // A full window with nothing past the watermark: this daemon predates `after` and would
+        // return the same page forever. Ack the page (all of it was passed here) to move on.
+        if let Some(last) = msgs.last().filter(|m| full && m.id <= shown) {
+            rpc(Request::Ack {
+                session: me.session.clone(),
+                until: last.id,
+            })
+            .ok()?;
+            continue;
+        }
         let mut waiting = false;
         for m in msgs {
             // A daemon older than `after` reads from the cursor: skip what this hook has passed.
