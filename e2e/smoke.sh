@@ -343,6 +343,17 @@ coord_session="$(printf '%s\n%s\n' \
   | "$marrow_mcp" --root "$proj3")"
 check "MCP exposes the coordination tools" "$coord_session" '"id"'
 
+echo "==> Hook scripts: claim, renew, release"
+if command -v jq >/dev/null 2>&1; then
+  # The plugin's copies, with this build first on PATH so no installed marrow is picked up.
+  hook() { PATH="$bin:$PATH" CLAUDE_PROJECT_DIR="$proj3" "$repo_root/plugins/marrow/hooks/marrow-$1.sh"; }
+  edit="{\"session_id\":\"hk\",\"tool_input\":{\"file_path\":\"$proj3/src/hooked.rs\"}}"
+  printf '%s' "$edit" | hook guard
+  check "the guard claims the repo-relative path" "$(c claims)" "[autoclaim] src/hooked.rs"
+  printf '%s' "$edit" | hook progress
+  check "an edit renews the claim the guard made" "$(c activity)" "renew: [autoclaim] src/hooked.rs"
+fi
+
 echo "==> Hive-mind: cross-session awareness (watch)"
 proj_w="$work/projectw"
 mkdir -p "$proj_w"
