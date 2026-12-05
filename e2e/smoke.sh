@@ -428,6 +428,15 @@ check "uninstall removes the Claude hooks" "[$(ls "$proj5/.claude/hooks" 2>/dev/
 check "uninstall keeps the user's own settings" "$(cat "$proj5/.claude/settings.json")" '"model"'
 check "nothing was written to the sandbox's user-level agent config" "[$(ls -A "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" 2>/dev/null)]" "[]"
 
+echo "==> Setup scopes: a project install and a global one side by side"
+s5() { "$marrow" --root "$proj5" "$@" > /dev/null 2>&1 || true; }
+s5 setup
+check "project setup wires this project's Codex hooks" "$(cat "$proj5/.codex/hooks.json")" "--vendor codex --stdin"
+s5 setup --global
+check "global setup wires the user-level Codex hooks" "$(cat "$CODEX_HOME/hooks.json")" "--vendor codex --stdin"
+absent "global setup takes this project's Codex hooks out" "$(cat "$proj5/.codex/hooks.json" 2>/dev/null)" "--vendor codex --stdin"
+s5 uninstall --global
+
 echo "==> Bare invocation: getting-started banner"
 check "marrow with no args points to setup" "$("$marrow")" "marrow setup"
 

@@ -482,6 +482,14 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         };
         register_codex_mcp(&bin_dir, &codex_dir, &codex_label, out)?;
         crate::codex_hooks::install(&codex_dir, &bin_dir, &codex_label, out)?;
+        let project_codex = root.join(".codex");
+        if global && codex_dir != project_codex && crate::codex_hooks::uninstall(&project_codex)? {
+            writeln!(
+                out,
+                "  codex hooks -> removed this project's own Marrow hooks from .codex/hooks.json (the global ones cover it)"
+            )
+            .ok();
+        }
         let project_md = root.join("AGENTS.md");
         if global {
             let global_md = codex_dir.join("AGENTS.md");
