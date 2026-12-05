@@ -2007,6 +2007,36 @@ mod tests {
     }
 
     #[test]
+    fn every_hook_finds_the_binary_the_same_way() {
+        // The plugin's copies are not patched by `with_bin_dir`: a curl or Homebrew install has to be
+        // found by the script's own lookup, in every hook and not only the bootstrap.
+        let lookup = |hook: &str| {
+            hook.lines()
+                .filter(|l| l.starts_with("[ -z \"$marrow\" ] && [ -x "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let want = lookup(BOOTSTRAP);
+        for dir in ["/opt/homebrew/bin", "$HOME/.cargo/bin", "$HOME/.local/bin"] {
+            assert!(want.contains(dir), "{want}");
+        }
+        for hook in [GUARD, PROGRESS, WATCH, RELEASE] {
+            assert_eq!(lookup(hook), want);
+            assert_ne!(with_bin_dir(hook, "/opt/x"), hook, "setup can still add its own dir");
+        }
+        for (ours, plugins) in [
+            (BOOTSTRAP, include_str!("../../../plugins/marrow/hooks/marrow-bootstrap.sh")),
+            (GUARD, include_str!("../../../plugins/marrow/hooks/marrow-guard.sh")),
+            (PROGRESS, include_str!("../../../plugins/marrow/hooks/marrow-progress.sh")),
+            (WATCH, include_str!("../../../plugins/marrow/hooks/marrow-watch.sh")),
+            (DISTILL, include_str!("../../../plugins/marrow/hooks/marrow-distill.sh")),
+            (RELEASE, include_str!("../../../plugins/marrow/hooks/marrow-release.sh")),
+        ] {
+            assert_eq!(ours, plugins, "the plugin ships the same hook scripts");
+        }
+    }
+
+    #[test]
     fn integration_commands_have_a_hard_deadline() {
         let (shell, flag) = if cfg!(windows) {
             ("cmd", "/C")
