@@ -200,6 +200,37 @@ fn two_codex_threads_under_one_app_server_stay_apart() {
     let _ = claude_proc.kill();
     let _ = claude_proc.wait();
 
+    // mem_ask_owner speaks as the calling thread too: the question is from A, and the owner's
+    // answer comes back to A's inbox.
+    std::env::set_var("MARROW_AGENT_PID", app_server.id().to_string());
+    let owner = marrow_store::identity::Identity::load_or_create()
+        .unwrap()
+        .principal();
+    let r = call(
+        root,
+        Some("thread-a"),
+        "mem_ask_owner",
+        json!({"owner": owner, "question": "who owns the parser?"}),
+    );
+    let room = r.split_whitespace().nth(3).unwrap().trim_end_matches(':');
+    let history = messaging::rpc(marrow_daemon::protocol::Request::Inbox {
+        session: b.session.clone(),
+        room: Some(room.into()),
+        limit: None,
+    });
+    let Ok(marrow_daemon::protocol::Response::Messages(history)) = history else {
+        panic!("{history:?}");
+    };
+    assert_eq!(history[0].from_session, a.session, "{r}");
+    call(
+        root,
+        Some("thread-b"),
+        "mem_reply",
+        json!({"room": room, "body": "I do.", "expects_reply": false}),
+    );
+    let inbox = call(root, Some("thread-a"), "mem_inbox", json!({}));
+    assert!(inbox.contains("I do."), "{inbox}");
+
     stop_tx.write_all(b"x").unwrap();
     srv.join().unwrap();
     let _ = app_server.kill();

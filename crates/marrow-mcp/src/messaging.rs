@@ -421,6 +421,14 @@ pub(crate) fn mcp_vendor() -> Vendor {
     }
 }
 
+/// The conversation making this MCP call. Codex and opencode need telling which one it is (see
+/// the module docs); the others are told apart by their socket or their own process.
+pub(crate) fn caller_thread(vendor: Vendor) -> Option<String> {
+    matches!(vendor, Vendor::Codex | Vendor::Opencode)
+        .then(|| crate::tools::CALLER.read().ok()?.clone())
+        .flatten()
+}
+
 /// Run a messaging tool through the daemon. `None` means the daemon is unavailable and the caller
 /// should use the ledger fallback.
 pub fn call(root: &Path, name: &str, args: &Value) -> Option<Result<String, String>> {
@@ -429,11 +437,7 @@ pub fn call(root: &Path, name: &str, args: &Value) -> Option<Result<String, Stri
     }
     let project = project_key(root);
     let vendor = mcp_vendor();
-    // Codex and opencode need telling which conversation is calling (see the module docs); the
-    // others are told apart by their socket or their own process.
-    let thread = matches!(vendor, Vendor::Codex | Vendor::Opencode)
-        .then(|| crate::tools::CALLER.read().ok()?.clone())
-        .flatten();
+    let thread = caller_thread(vendor);
     let wake = wake_from_env(vendor, thread.as_deref());
     let me = match session(&project, vendor, thread, wake, false) {
         Ok(s) => s,
