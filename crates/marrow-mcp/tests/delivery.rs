@@ -6,7 +6,9 @@
 #![cfg(unix)]
 
 use marrow_daemon::guard::Limits;
-use marrow_daemon::protocol::{DeliveryState, Message, Request, Response, Vendor, WakeAddress};
+use marrow_daemon::protocol::{
+    DeliveryState, Message, Request, Response, SendRequest, Vendor, WakeAddress,
+};
 use marrow_daemon::server::{self, Daemon};
 use marrow_mcp::{messaging, tools};
 use serde_json::{json, Value};
@@ -332,6 +334,46 @@ fn every_message_is_shown_once_and_never_lost() {
     assert_eq!(back.unwrap().session, codex.session);
     // A session the daemon still knows is left exactly as it is.
     messaging::revive(&project, Vendor::Codex, "thread-r");
+    assert!(codex_notice().is_none());
+
+    // Mail of this project the hook has not shown yet, a turn in another project that shows
+    // newer mail there, and back: the older mail is still announced, once.
+    call(
+        root,
+        "mem_ask",
+        json!({"to": ["codex-marrow"], "body": "Is the p schema final?"}),
+    );
+    let elsewhere = "/no/such/q";
+    let in_q = |id: &str| {
+        let id = Some(id.to_string());
+        messaging::session(elsewhere, Vendor::Codex, id, WakeAddress::HookOnly, true).unwrap()
+    };
+    in_q("thread-r");
+    let r = messaging::rpc(Request::Send(SendRequest {
+        from: in_q("thread-q").session,
+        project: elsewhere.into(),
+        to: vec![codex.session.clone()],
+        room: None,
+        topic: None,
+        body: "Is the q build green?".into(),
+        in_reply_to: None,
+        expects_reply: true,
+        priority: Default::default(),
+        close: false,
+    }));
+    assert!(matches!(r, Ok(Response::Sent(_))), "{r:?}");
+    let n = messaging::turn_notice(elsewhere, Vendor::Codex, thread.clone()).unwrap();
+    assert!(n.contains("q build") && !n.contains("p schema"), "{n}");
+    messaging::session(
+        &project,
+        Vendor::Codex,
+        thread.clone(),
+        WakeAddress::HookOnly,
+        true,
+    )
+    .unwrap();
+    let n = codex_notice().expect("the mail that waited in this project is shown");
+    assert!(n.contains("p schema") && !n.contains("q build"), "{n}");
     assert!(codex_notice().is_none());
 
     // `marrow send` in the shell of a Codex thread the daemon has not met: it is that thread,

@@ -806,7 +806,7 @@ pub fn legacy_args(args: &Value) -> Value {
 /// What the turn-boundary hook injects: unread messages addressed to THIS session that were not
 /// already pushed into it (no push path, failed wake, `later`, FYI), never acks or system notes,
 /// never other projects, at most [`NOTICE_LINES`] lines. Each message is injected once: a
-/// per-session watermark under `$MARROW_HOME/run/shown/` records how far this hook has got.
+/// per-session, per-project watermark under `$MARROW_HOME/run/shown/` records how far this hook has got.
 ///
 /// The watermark only passes a message whose fate is settled. One whose push is under way right
 /// now stops it: the push shows that message, and if the push fails the next turn does, so it is
@@ -834,10 +834,17 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
     };
     let mark = marrow_daemon::paths::run_dir().join("shown");
     let file = mark.join(&me.session);
-    let was: i64 = std::fs::read_to_string(&file)
+    // One watermark per project: mail of this one that waited while the session was in another
+    // has lower ids than what was shown there. A bare number (older versions) counts for here.
+    let mut marks = std::fs::read_to_string(&file)
         .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .map(|v| match v {
+            Value::Object(_) => v,
+            n => json!({ project: n }),
+        })
+        .unwrap_or_else(|| json!({}));
+    let was = marks[project].as_i64().unwrap_or(0);
     let mut shown = was;
     let mut fresh: Vec<Message> = Vec::new();
     // Read past the watermark, not from the agent's ack cursor: the hook never acks, so mail the
@@ -872,7 +879,8 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
     if shown > was {
         let _ = marrow_daemon::paths::ensure_private_dir(&mark).and_then(|_| {
             let tmp = mark.join(format!("{}.tmp", me.session));
-            std::fs::write(&tmp, shown.to_string())?;
+            marks[project] = json!(shown);
+            std::fs::write(&tmp, marks.to_string())?;
             std::fs::rename(&tmp, &file)
         });
     }
