@@ -951,12 +951,17 @@ impl Daemon {
                 v.reverse();
                 v
             }
+            // Only the project the session is in now: it can neither read in full nor answer a
+            // room of another one. That mail is hidden, not gone: `ack` leaves it unread, so it
+            // is listed again (below the cursor too) once the session is back there.
             None => {
                 let mut st = c.prepare(&format!(
                     "{SEL}, d.state,
                         d.state = 'recorded' AND d.note = 'waking' AND COALESCE(d.woke_at, 0) >= ?3
                      {FROM} JOIN deliveries d ON d.msg_id = m.id AND d.session = ?1
-                     WHERE m.id > MAX(COALESCE((SELECT until FROM cursors WHERE session = ?1), 0), ?4)
+                     WHERE m.project = (SELECT project FROM sessions WHERE session = ?1)
+                       AND m.id > ?4 AND (d.state <> 'read' OR m.id >
+                        COALESCE((SELECT until FROM cursors WHERE session = ?1), 0))
                      ORDER BY m.id LIMIT ?2"
                 ))?;
                 let pending = now() - WAKE_PENDING_SECS;
@@ -988,7 +993,9 @@ impl Daemon {
                 params![session, until],
             )?;
             tx.execute(
-                "UPDATE deliveries SET state = 'read' WHERE session = ?1 AND msg_id > ?2 AND msg_id <= ?3",
+                "UPDATE deliveries SET state = 'read' WHERE session = ?1 AND msg_id > ?2 AND msg_id <= ?3
+                 AND msg_id IN (SELECT id FROM messages WHERE project =
+                    (SELECT project FROM sessions WHERE session = ?1))",
                 params![session, old, until],
             )?;
         }
@@ -1066,7 +1073,7 @@ impl Daemon {
             let unread: u64 = match session {
                 Some(s) => c.query_row(
                     "SELECT COUNT(*) FROM deliveries d JOIN messages m ON m.id = d.msg_id
-                     WHERE d.session = ?1 AND m.room = ?2 AND d.msg_id > ?3",
+                     WHERE d.session = ?1 AND m.room = ?2 AND (d.msg_id > ?3 OR d.state <> 'read')",
                     params![s, room, cursor],
                     |x| x.get::<_, i64>(0).map(|n| n.max(0) as u64),
                 )?,
@@ -1341,9 +1348,19 @@ mod tests {
     }
 
     fn reg(d: &Daemon, vendor: Vendor, ext: &str, wake: WakeAddress) -> SessionInfo {
+        reg_in(d, "/p", vendor, ext, wake)
+    }
+
+    fn reg_in(
+        d: &Daemon,
+        project: &str,
+        vendor: Vendor,
+        ext: &str,
+        wake: WakeAddress,
+    ) -> SessionInfo {
         match d.handle(Request::Register {
             vendor,
-            project: "/p".into(),
+            project: project.into(),
             label: None,
             agent_pid: None,
             external_id: Some(ext.into()),
@@ -2371,15 +2388,8 @@ mod tests {
         let (q, _) =
             t.d.send(msg(&a.session, &[&b.label], "Is the schema final"))
                 .unwrap();
-        let moved = t.d.handle(Request::Register {
-            vendor: Vendor::Codex,
-            project: "/q".into(),
-            label: None,
-            agent_pid: None,
-            external_id: Some("b".into()),
-            wake: sock("b"),
-        });
-        assert!(matches!(moved, Response::Session(s) if s.session == b.session));
+        let moved = reg_in(&t.d, "/q", Vendor::Codex, "b", sock("b"));
+        assert_eq!(moved.session, b.session);
         let (r, jobs) =
             t.d.send(in_room(
                 &a.session,
@@ -2388,14 +2398,56 @@ mod tests {
             ))
             .unwrap();
         assert!(jobs.is_empty() && r.deliveries.is_empty(), "{r:?}");
-        // Nor is it "away" from that room once its window closes.
+        // Its window closes, and the room goes on. Back in /q it cannot read that room, so its
+        // unread inbox does not list what was said there...
         t.d.handle(Request::Unregister {
             session: b.session.clone(),
         });
-        let (r, _) =
+        let (kept, _) =
             t.d.send(in_room(&a.session, &q.room, "Does it need a backfill"))
                 .unwrap();
-        assert!(r.deliveries.is_empty(), "{r:?}");
+        reg_in(&t.d, "/q", Vendor::Codex, "b", sock("b"));
+        let c = reg_in(&t.d, "/q", Vendor::ClaudeCode, "c", sock("c"));
+        let mut m = msg(&c.session, &[&b.session], "Is the q build green");
+        m.project = "/q".into();
+        let (here, _) = t.d.send(m).unwrap();
+        let ids = |d: &Daemon| {
+            unread(d, &b.session)
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&t.d), vec![here.msg_id]);
+        // ...and acking there does not mark it read: it is unread again back in /p.
+        t.d.ack(&b.session, here.msg_id).unwrap();
+        assert!(ids(&t.d).is_empty());
+        reg(&t.d, Vendor::Codex, "b", sock("b"));
+        assert_eq!(ids(&t.d), vec![q.msg_id, kept.msg_id]);
+        let rooms = t.d.rooms(Some(&b.session), "/p", None).unwrap();
+        assert_eq!(rooms[0].unread, 2, "{rooms:?}");
+    }
+
+    /// A session is registered from two independently chosen roots (the MCP server's, the
+    /// SessionStart hook's cwd): a flip to another project and back must cost it nothing.
+    #[test]
+    fn a_session_back_in_its_project_is_still_in_its_rooms() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
+        let (q, _) =
+            t.d.send(msg(&a.session, &[&b.label], "Is the schema final"))
+                .unwrap();
+        reg_in(&t.d, "/q", Vendor::Codex, "b", sock("b"));
+        reg(&t.d, Vendor::Codex, "b", sock("b"));
+        assert!(t.d.inbox(&b.session, Some(&q.room), None, None).is_ok());
+        let (r, _) =
+            t.d.send(in_room(
+                &a.session,
+                &q.room,
+                "And which migration applies it",
+            ))
+            .unwrap();
+        assert_eq!(r.deliveries.len(), 1, "{r:?}");
     }
 
     /// X asked as `codex-p` and its window closed. A new window must not become `codex-p`:
