@@ -200,13 +200,15 @@ impl Daemon {
     /// A Codex thread can only be pushed through the app-server that has it open. Codex also
     /// runs threads in other processes (an IDE extension's own app-server); asked to wake one of
     /// those, the shared app-server would load its own copy and run the turn where nobody sees
-    /// it. Such a session is delivered to at its turn boundary instead.
+    /// it. Such a session is delivered to at its turn boundary instead. An app-server that does
+    /// not answer has not said so: the address is kept, or [`Self::sweep_codex`] would never
+    /// look at the session again.
     fn pushable(&self, wake: WakeAddress) -> WakeAddress {
         match &wake {
             WakeAddress::CodexAppServer { socket, thread_id }
                 if self.wake_log.is_none()
-                    && !wake::codex::loaded_threads(socket)
-                        .is_some_and(|open| open.contains(thread_id)) =>
+                    && wake::codex::loaded_threads(socket)
+                        .is_some_and(|open| !open.contains(thread_id)) =>
             {
                 WakeAddress::HookOnly
             }
@@ -1990,6 +1992,20 @@ mod tests {
 
         // A thread this app-server does not host (an IDE's own) gets no push address at all.
         assert_eq!(codex("thread-elsewhere").wake, WakeAddress::HookOnly);
+    }
+
+    /// An app-server that does not answer has not said the thread is elsewhere: the
+    /// session keeps its push address, and with it the sweep that ends it when its window closes.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_server_that_does_not_answer_does_not_cost_a_codex_session_its_push_address() {
+        let t = daemon(Limits::default());
+        let wake = WakeAddress::CodexAppServer {
+            socket: "/nonexistent/marrow-test-app-server.sock".into(),
+            thread_id: "thread-a".into(),
+        };
+        let a = reg(&t.d, Vendor::Codex, "thread-a", wake.clone());
+        assert_eq!(a.wake, wake);
     }
 
     // ---- Scenario tests: several sessions of several vendors, lifecycles, restarts, hostile input.
