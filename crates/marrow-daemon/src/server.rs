@@ -978,27 +978,20 @@ impl Daemon {
     fn ack(&self, session: &str, until: i64) -> rusqlite::Result<()> {
         let mut c = self.conn();
         let tx = c.transaction()?;
-        let old: i64 = tx
-            .query_row(
-                "SELECT until FROM cursors WHERE session = ?1",
-                params![session],
-                |x| x.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        if until > old {
-            tx.execute(
-                "INSERT INTO cursors (session, until) VALUES (?1, ?2)
-                 ON CONFLICT(session) DO UPDATE SET until = ?2",
-                params![session, until],
-            )?;
-            tx.execute(
-                "UPDATE deliveries SET state = 'read' WHERE session = ?1 AND msg_id > ?2 AND msg_id <= ?3
-                 AND msg_id IN (SELECT id FROM messages WHERE project =
-                    (SELECT project FROM sessions WHERE session = ?1))",
-                params![session, old, until],
-            )?;
-        }
+        tx.execute(
+            "INSERT INTO cursors (session, until) VALUES (?1, ?2)
+             ON CONFLICT(session) DO UPDATE SET until = MAX(until, ?2)",
+            params![session, until],
+        )?;
+        // Not only above the old cursor: mail of this project that came while the session was in
+        // another one sits below the cursor it moved there.
+        tx.execute(
+            "UPDATE deliveries SET state = 'read'
+             WHERE session = ?1 AND msg_id <= ?2 AND state <> 'read'
+               AND msg_id IN (SELECT id FROM messages WHERE project =
+                  (SELECT project FROM sessions WHERE session = ?1))",
+            params![session, until],
+        )?;
         tx.commit()
     }
 
@@ -2425,6 +2418,11 @@ mod tests {
         assert_eq!(ids(&t.d), vec![q.msg_id, kept.msg_id]);
         let rooms = t.d.rooms(Some(&b.session), "/p", None).unwrap();
         assert_eq!(rooms[0].unread, 2, "{rooms:?}");
+        // Below the cursor the /q ack left, and still ackable.
+        t.d.ack(&b.session, kept.msg_id).unwrap();
+        assert!(ids(&t.d).is_empty());
+        let rooms = t.d.rooms(Some(&b.session), "/p", None).unwrap();
+        assert_eq!(rooms[0].unread, 0, "{rooms:?}");
     }
 
     /// A session is registered from two independently chosen roots (the MCP server's, the
