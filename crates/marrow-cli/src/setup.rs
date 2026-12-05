@@ -1995,7 +1995,8 @@ mod tests {
 
     #[test]
     fn only_marrows_own_hook_commands_count_as_marrows() {
-        let group = |command: &str| serde_json::json!({"hooks": [{"type": "command", "command": command}]});
+        let group =
+            |command: &str| serde_json::json!({"hooks": [{"type": "command", "command": command}]});
         // The user's own hooks, in a directory or worktree that happens to be named after Marrow.
         for theirs in [
             "/home/u/marrow-notes/say-done.sh",
@@ -2032,8 +2033,15 @@ mod tests {
         let block = codex_server_block("/new");
         let updated = replace_toml_table(existing, "mcp_servers.marrow", &block)
             .expect("a header with a trailing comment is still the table");
-        assert_eq!(updated.matches("[mcp_servers.marrow]").count(), 1, "{updated}");
-        assert!(updated.contains("/new/marrow-mcp") && !updated.contains("/old/"), "{updated}");
+        assert_eq!(
+            updated.matches("[mcp_servers.marrow]").count(),
+            1,
+            "{updated}"
+        );
+        assert!(
+            updated.contains("/new/marrow-mcp") && !updated.contains("/old/"),
+            "{updated}"
+        );
 
         // Uninstall takes the subtables too: one left behind is a server entry with no command.
         let removed = remove_toml_table(existing, "mcp_servers.marrow").unwrap();
@@ -2059,15 +2067,37 @@ mod tests {
         }
         for hook in [GUARD, PROGRESS, WATCH, RELEASE] {
             assert_eq!(lookup(hook), want);
-            assert_ne!(with_bin_dir(hook, "/opt/x"), hook, "setup can still add its own dir");
+            assert_ne!(
+                with_bin_dir(hook, "/opt/x"),
+                hook,
+                "setup can still add its own dir"
+            );
         }
         for (ours, plugins) in [
-            (BOOTSTRAP, include_str!("../../../plugins/marrow/hooks/marrow-bootstrap.sh")),
-            (GUARD, include_str!("../../../plugins/marrow/hooks/marrow-guard.sh")),
-            (PROGRESS, include_str!("../../../plugins/marrow/hooks/marrow-progress.sh")),
-            (WATCH, include_str!("../../../plugins/marrow/hooks/marrow-watch.sh")),
-            (DISTILL, include_str!("../../../plugins/marrow/hooks/marrow-distill.sh")),
-            (RELEASE, include_str!("../../../plugins/marrow/hooks/marrow-release.sh")),
+            (
+                BOOTSTRAP,
+                include_str!("../../../plugins/marrow/hooks/marrow-bootstrap.sh"),
+            ),
+            (
+                GUARD,
+                include_str!("../../../plugins/marrow/hooks/marrow-guard.sh"),
+            ),
+            (
+                PROGRESS,
+                include_str!("../../../plugins/marrow/hooks/marrow-progress.sh"),
+            ),
+            (
+                WATCH,
+                include_str!("../../../plugins/marrow/hooks/marrow-watch.sh"),
+            ),
+            (
+                DISTILL,
+                include_str!("../../../plugins/marrow/hooks/marrow-distill.sh"),
+            ),
+            (
+                RELEASE,
+                include_str!("../../../plugins/marrow/hooks/marrow-release.sh"),
+            ),
         ] {
             assert_eq!(ours, plugins, "the plugin ships the same hook scripts");
         }
