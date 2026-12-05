@@ -386,8 +386,9 @@ impl Daemon {
     pub fn send(&self, r: SendRequest) -> Res<(SendReceipt, Vec<WakeJob>)> {
         /// Whether `asker` is waiting on `responder` in `room`: the latest thing it said there
         /// asked for a reply, and `responder` has posted nothing there since, apart from `msg`
-        /// itself. Its acknowledgements say nothing: thanking one agent for its answer does not
-        /// take the question back from the others.
+        /// itself. Acknowledgements say nothing, on either side: thanking one agent for its
+        /// answer does not take the question back from the others, and a responder's "got it"
+        /// is not yet its answer.
         fn awaits_answer(
             tx: &Transaction,
             room: &str,
@@ -411,7 +412,8 @@ impl Daemon {
             let answered: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM messages
-                     WHERE room = ?1 AND from_session = ?2 AND id > ?3 AND id <> ?4)",
+                     WHERE room = ?1 AND from_session = ?2 AND id > ?3 AND id <> ?4
+                     AND kind = 'normal')",
                     params![room, responder, asked, msg],
                     |x| x.get(0),
                 )
@@ -2244,6 +2246,27 @@ mod tests {
         )
         .is_empty());
         assert!(fyi(&b.session, "The dev ones rotate on Friday").is_empty());
+    }
+
+    /// "Got it" is not the answer: the answer that follows it still wakes the asker.
+    #[test]
+    fn an_acknowledgement_does_not_use_up_the_answer_wake() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
+        let (q, _) =
+            t.d.send(msg(&a.session, &[&b.session], "Which branch has the fix"))
+                .unwrap();
+        let fyi = |body: &str| {
+            let mut m = in_room(&b.session, &q.room, body);
+            m.expects_reply = false;
+            woken(&t.d.send(m).unwrap().1)
+        };
+        assert!(fyi("Got it, thanks").is_empty());
+        assert_eq!(
+            fyi("It is on fix/parser, two commits ahead of main"),
+            std::slice::from_ref(&a.session)
+        );
     }
 
     /// A Codex window closes while its question is being answered. The answer must be its mail
