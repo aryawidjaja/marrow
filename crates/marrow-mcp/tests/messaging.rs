@@ -248,67 +248,19 @@ fn two_sessions_talk_through_mcp() {
     let sock = home.path().join("run/marrowd.sock");
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).unwrap();
-    // Once set, the stand-in is a 1.0.2 daemon instead: this ack cursor, and no `Inbox.after`.
-    let old_cursor = std::sync::Arc::new(std::sync::Mutex::new(None::<i64>));
-    let cursor = old_cursor.clone();
-    let me = marrow_daemon::protocol::SessionInfo {
-        session: "s_01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
-        vendor: Vendor::ClaudeCode,
-        label: "claude-marrow".into(),
-        project: project.clone(),
-        agent_pid: None,
-        external_id: None,
-        wake: marrow_daemon::protocol::WakeAddress::HookOnly,
-        registered_at: 0,
-        last_seen: 0,
-    };
-    let session = me.session.clone();
     std::thread::spawn(move || {
-        use marrow_daemon::protocol::{DeliveryState, Message, MsgKind, Request, Response};
         use std::io::{BufRead, BufReader};
         for conn in listener.incoming() {
             let mut conn = conn.unwrap();
             let mut line = String::new();
             let _ = BufReader::new(&conn).read_line(&mut line);
-            let mut cursor = cursor.lock().unwrap();
-            let answer = match (serde_json::from_str(&line), *cursor) {
-                (Ok(Request::Ping), _) => Response::Pong {
+            if line.contains("ping") {
+                let pong = marrow_daemon::protocol::Response::Pong {
                     version: "test".into(),
-                    protocol: 1,
-                },
-                (Ok(Request::Whoami { .. }), Some(_)) => Response::Session(me.clone()),
-                // 200 pushed messages, then one that was only recorded.
-                (Ok(Request::Inbox { .. }), Some(at)) => Response::Messages(
-                    (at + 1..=201)
-                        .take(200)
-                        .map(|id| Message {
-                            id,
-                            room: "r_1".into(),
-                            topic: None,
-                            from_session: "s_other".into(),
-                            from_label: "codex-marrow".into(),
-                            from_vendor: Vendor::Codex,
-                            body: format!("message {id}"),
-                            in_reply_to: None,
-                            expects_reply: false,
-                            kind: MsgKind::Normal,
-                            ts: 0,
-                            delivery: Some(if id == 201 {
-                                DeliveryState::Recorded
-                            } else {
-                                DeliveryState::Pushed
-                            }),
-                            in_flight: false,
-                        })
-                        .collect(),
-                ),
-                (Ok(Request::Ack { until, .. }), Some(_)) => {
-                    *cursor = Some(until);
-                    Response::Ok
-                }
-                _ => continue,
-            };
-            let _ = writeln!(conn, "{}", serde_json::to_string(&answer).unwrap());
+                    protocol: marrow_daemon::protocol::PROTOCOL_VERSION,
+                };
+                let _ = writeln!(conn, "{}", serde_json::to_string(&pong).unwrap());
+            }
         }
     });
     marrow_daemon::client::ensure_running().expect("the stand-in answers pings");
@@ -319,14 +271,6 @@ fn two_sessions_talk_through_mcp() {
         let e = tools::call(root, tool, &args).expect_err(tool);
         assert!(e.contains("marrowd"), "{e}");
     }
-
-    // Binaries upgraded, daemon not restarted: it ignores `after` and reads from the ack cursor.
-    // A full window of mail this hook has already passed must not hide what comes after it.
-    *old_cursor.lock().unwrap() = Some(0);
-    std::fs::write(home.path().join("run/shown").join(&session), "200").unwrap();
-    let n = messaging::turn_notice(&project, Vendor::ClaudeCode, None)
-        .expect("mail behind a full window of an old daemon is shown");
-    assert!(n.contains("message 201"), "{n}");
 
     for mut c in [pa, pb, pc] {
         let _ = c.kill();

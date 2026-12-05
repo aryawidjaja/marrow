@@ -125,14 +125,21 @@ pub fn request_at(_socket: &Path, _req: &Request) -> Result<Response, String> {
     Err(UNAVAILABLE.into())
 }
 
-/// Make sure a daemon answers on the default socket, spawning a detached `marrowd` if not.
+/// Make sure a daemon of at least this protocol answers on the default socket, spawning a detached
+/// `marrowd` if not. An older daemon left running by an upgrade is stopped first: it would ignore
+/// request fields it does not know. A newer one is accepted as it is.
 /// Bounded: returns within ~4 s whatever happens.
 #[cfg(unix)]
 pub fn ensure_running() -> Result<(), String> {
+    use crate::protocol::PROTOCOL_VERSION;
     use std::os::unix::io::AsRawFd;
     use std::time::Instant;
     let sock = crate::paths::socket_path();
-    let alive = || matches!(request_at(&sock, &Request::Ping), Ok(Response::Pong { .. }));
+    let answering = || match request_at(&sock, &Request::Ping) {
+        Ok(Response::Pong { protocol, .. }) => Some(protocol),
+        _ => None,
+    };
+    let alive = || answering().is_some_and(|p| p >= PROTOCOL_VERSION);
     if alive() {
         return Ok(());
     }
@@ -152,8 +159,25 @@ pub fn ensure_running() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    if alive() {
-        return Ok(());
+    match answering() {
+        Some(p) if p >= PROTOCOL_VERSION => return Ok(()),
+        // Under the spawn lock, so only one client stops it; the pid is the one it reports
+        // (what `marrow daemon stop` uses).
+        Some(_) => {
+            let pid = match request_at(&sock, &Request::Stats) {
+                Ok(Response::Stats(v)) => v["pid"].as_u64(),
+                _ => None,
+            }
+            .and_then(|p| libc::pid_t::try_from(p).ok())
+            .filter(|p| *p > 1);
+            // SAFETY: SIGTERM to the pid a same-user daemon reported as its own.
+            if pid.is_some_and(|p| unsafe { libc::kill(p, libc::SIGTERM) } == 0) {
+                while answering().is_some() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+        None => {}
     }
     spawn_detached()?;
     let deadline = Instant::now() + TIMEOUT;

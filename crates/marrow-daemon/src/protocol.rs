@@ -9,8 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Protocol version. Bump on any breaking change; clients refuse a daemon with another major.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Protocol version. Bump on any change an older daemon would get wrong: a client restarts a
+/// daemon that reports a lower one (`client::ensure_running`). 2 added `Inbox.after`.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Which agent product a session runs in.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]

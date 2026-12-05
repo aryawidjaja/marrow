@@ -1,0 +1,54 @@
+//! A daemon left running by an older install is stopped by `ensure_running`; a current or newer
+//! one is left alone. The "daemon" is a stand-in socket and its pid a sleeper this test spawned.
+#![cfg(unix)]
+
+use marrow_daemon::client;
+use marrow_daemon::protocol::{Request, Response, PROTOCOL_VERSION};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::os::unix::process::ExitStatusExt;
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+#[test]
+fn an_older_daemon_is_stopped_and_a_newer_one_is_not() {
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("MARROW_HOME", home.path());
+    // The respawn must fail: no real daemon is ever started from this test.
+    std::env::set_var("MARROWD_BIN", "/nonexistent/marrowd");
+    let run = home.path().join("run");
+    marrow_daemon::paths::ensure_private_dir(&run).unwrap();
+    let listener = UnixListener::bind(run.join("marrowd.sock")).unwrap();
+    let mut sleeper = Command::new("sleep").arg("120").spawn().unwrap();
+    let pid = sleeper.id();
+    let protocol = Arc::new(AtomicU32::new(0));
+    let answers = protocol.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&conn).read_line(&mut line);
+            let answer = match serde_json::from_str(&line) {
+                Ok(Request::Ping) => Response::Pong {
+                    version: "test".into(),
+                    protocol: answers.load(Ordering::SeqCst),
+                },
+                Ok(Request::Stats) => Response::Stats(serde_json::json!({ "pid": pid })),
+                _ => continue,
+            };
+            let _ = writeln!(conn, "{}", serde_json::to_string(&answer).unwrap());
+        }
+    });
+
+    for current in [PROTOCOL_VERSION, PROTOCOL_VERSION + 1] {
+        protocol.store(current, Ordering::SeqCst);
+        client::ensure_running().expect("a current or newer daemon is accepted");
+        assert!(sleeper.try_wait().unwrap().is_none(), "protocol {current}");
+    }
+
+    protocol.store(PROTOCOL_VERSION - 1, Ordering::SeqCst);
+    client::ensure_running().expect_err("the stand-in keeps answering and nothing can respawn");
+    let status = sleeper.wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+}
