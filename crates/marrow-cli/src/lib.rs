@@ -1861,7 +1861,7 @@ fn daemon_inbox(root: &std::path::Path, room: Option<&str>) -> Option<String> {
     };
     Some(match messaging::rpc_ensure(req) {
         Err(messaging::Fail::Unavailable(_)) => return None,
-        Err(messaging::Fail::Daemon(e)) => format!("error: {e}\n"),
+        Err(e) => format!("error: {}\n", e.message()),
         Ok(Response::Rooms(r)) => messaging::render_rooms(&r),
         Ok(Response::Messages(m)) => m
             .iter()

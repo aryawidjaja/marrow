@@ -245,6 +245,35 @@ fn two_sessions_talk_through_mcp() {
     );
     assert!(r.contains("\"posted\":true"), "{r}");
 
+    // A daemon that is there but breaks off mid-call is an error, not "no daemon": the ledger
+    // must not hand out a receipt for a message no session reads, or show an empty inbox.
+    let sock = home.path().join("run/marrowd.sock");
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&conn).read_line(&mut line);
+            if line.contains("ping") {
+                let pong = marrow_daemon::protocol::Response::Pong {
+                    version: "test".into(),
+                    protocol: 1,
+                };
+                let _ = writeln!(conn, "{}", serde_json::to_string(&pong).unwrap());
+            }
+        }
+    });
+    marrow_daemon::client::ensure_running().expect("the stand-in answers pings");
+    for (tool, args) in [
+        ("mem_ask", json!({"to": ["codex"], "body": "lost?"})),
+        ("mem_inbox", json!({})),
+    ] {
+        let e = tools::call(root, tool, &args).expect_err(tool);
+        assert!(e.contains("marrowd"), "{e}");
+    }
+
     for mut c in [pa, pb, pc] {
         let _ = c.kill();
         let _ = c.wait();

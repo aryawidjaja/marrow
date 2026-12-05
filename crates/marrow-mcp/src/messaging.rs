@@ -91,6 +91,9 @@ pub fn definitions() -> Vec<Value> {
 pub enum Fail {
     /// No daemon (Windows, or it would not start): use the ledger fallback.
     Unavailable(String),
+    /// The daemon was reached but the call broke off (timeout, unreadable reply). It may have
+    /// been carried out: report it, never repeat it on the ledger.
+    Broken(String),
     /// The daemon answered with an error: report it.
     Daemon(String),
 }
@@ -98,7 +101,7 @@ pub enum Fail {
 impl Fail {
     pub fn message(self) -> String {
         match self {
-            Fail::Unavailable(m) | Fail::Daemon(m) => m,
+            Fail::Unavailable(m) | Fail::Broken(m) | Fail::Daemon(m) => m,
         }
     }
 }
@@ -106,7 +109,11 @@ impl Fail {
 /// One request to an already-running daemon.
 pub fn rpc(r: Request) -> Result<Response, Fail> {
     match client::request(&r) {
-        Err(e) => Err(Fail::Unavailable(e)),
+        // The client's errors are text; these two are the ones raised before anything is sent.
+        Err(e) if e.starts_with("marrowd not reachable") || e == client::UNAVAILABLE => {
+            Err(Fail::Unavailable(e))
+        }
+        Err(e) => Err(Fail::Broken(e)),
         Ok(Response::Error { message }) => Err(Fail::Daemon(message)),
         Ok(resp) => Ok(resp),
     }
@@ -330,7 +337,7 @@ pub fn shell_session(project: &str) -> Result<SessionInfo, Fail> {
         ancestor_pids: pid.into_iter().collect(),
     }) {
         Ok(Response::Session(s)) if s.project == project => Ok(s),
-        Err(Fail::Unavailable(e)) => Err(Fail::Unavailable(e)),
+        Err(e @ (Fail::Unavailable(_) | Fail::Broken(_))) => Err(e),
         // A Codex thread the daemon has not met yet is still that thread, not a stranger.
         Err(Fail::Daemon(_)) if thread.is_some() => {
             let wake = wake_from_env(Vendor::Codex, thread.as_deref());
@@ -442,7 +449,7 @@ pub fn call(root: &Path, name: &str, args: &Value) -> Option<Result<String, Stri
     let me = match session(&project, vendor, thread, wake, false) {
         Ok(s) => s,
         Err(Fail::Unavailable(_)) => return None,
-        Err(Fail::Daemon(e)) => return Some(Err(e)),
+        Err(e) => return Some(Err(e.message())),
     };
     let r = match name {
         "mem_ask" => ask(&me, args),
