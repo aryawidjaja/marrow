@@ -343,17 +343,36 @@ fn merge_hooks_into(existing: &str, marrow: &str) -> Option<String> {
     serde_json::to_string_pretty(&root).ok()
 }
 
-/// A hook group is "ours" if any of its commands references a Marrow hook script.
+/// The hook scripts setup registers, and the ones earlier releases did.
+const HOOK_SCRIPTS: [&str; 8] = [
+    "marrow-bootstrap.sh",
+    "marrow-guard.sh",
+    "marrow-progress.sh",
+    "marrow-watch.sh",
+    "marrow-distill.sh",
+    "marrow-release.sh",
+    "marrow-stop.sh",
+    "marrow-finished.sh",
+];
+
+/// A hook group is "ours" if any of its commands runs one of Marrow's hook scripts. Matching on
+/// the script itself, not on "marrow-" anywhere: the user's own hooks may live under a path such as
+/// `marrow-notes/`, and those must survive a re-run and an uninstall.
 fn is_marrow_group(group: &serde_json::Value) -> bool {
+    let ours = |command: &str| {
+        let command = command.trim_end_matches('"');
+        HOOK_SCRIPTS.iter().any(|script| {
+            command
+                .strip_suffix(script)
+                .is_some_and(|dir| dir.ends_with("/hooks/"))
+        })
+    };
     group
         .get("hooks")
         .and_then(|h| h.as_array())
         .is_some_and(|hs| {
-            hs.iter().any(|h| {
-                h.get("command")
-                    .and_then(|c| c.as_str())
-                    .is_some_and(|c| c.contains("marrow-"))
-            })
+            hs.iter()
+                .any(|h| h.get("command").and_then(|c| c.as_str()).is_some_and(ours))
         })
 }
 
@@ -1921,6 +1940,39 @@ mod tests {
             block.contains("command = \"C:/Users/me/.cargo/bin/marrow-mcp\""),
             "{block}"
         );
+    }
+
+    #[test]
+    fn only_marrows_own_hook_commands_count_as_marrows() {
+        let group = |command: &str| serde_json::json!({"hooks": [{"type": "command", "command": command}]});
+        // The user's own hooks, in a directory or worktree that happens to be named after Marrow.
+        for theirs in [
+            "/home/u/marrow-notes/say-done.sh",
+            "/work/marrow-fix/scripts/lint.sh",
+            "echo marrow-guard.sh is slow today",
+            "my-own-linter",
+        ] {
+            assert!(!is_marrow_group(&group(theirs)), "{theirs}");
+        }
+        // Every form setup has written: bare, quoted, absolute, through bash, and retired scripts.
+        for ours in [
+            "$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-guard.sh",
+            "\"$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-release.sh\"",
+            "/home/u/.claude/hooks/marrow-bootstrap.sh",
+            "\"/work/marrow-fix/.claude/hooks/marrow-watch.sh\"",
+            "bash \"C:/Users/me/.claude/hooks/marrow-progress.sh\"",
+            "$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-stop.sh",
+        ] {
+            assert!(is_marrow_group(&group(ours)), "{ours}");
+        }
+
+        let mine = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/home/u/marrow-notes/say-done.sh"}]}]}}"#;
+        let merged = merge_hooks_into(mine, &hook_settings("/home/u/.claude/hooks")).unwrap();
+        let again = merge_hooks_into(&merged, &hook_settings("/home/u/.claude/hooks")).unwrap();
+        assert_eq!(merged, again);
+        let stripped = strip_hooks_from(&again).unwrap();
+        assert!(stripped.contains("marrow-notes/say-done.sh"), "{stripped}");
+        assert!(!stripped.contains("marrow-guard.sh"), "{stripped}");
     }
 
     #[test]
