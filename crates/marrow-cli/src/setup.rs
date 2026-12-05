@@ -1898,6 +1898,21 @@ mod tests {
     }
 
     #[test]
+    fn claims_are_released_when_the_session_ends() {
+        // Stop does not fire for a session that is interrupted or closed mid-turn.
+        for registration in [
+            SETTINGS,
+            include_str!("../../../plugins/marrow/hooks/hooks.json"),
+        ] {
+            let doc: serde_json::Value = serde_json::from_str(registration).unwrap();
+            let command = doc["hooks"]["SessionEnd"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(command.contains("marrow-release.sh"), "{registration}");
+        }
+    }
+
+    #[test]
     fn integration_commands_have_a_hard_deadline() {
         let (shell, flag) = if cfg!(windows) {
             ("cmd", "/C")

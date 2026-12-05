@@ -352,6 +352,12 @@ if command -v jq >/dev/null 2>&1; then
   check "the guard claims the repo-relative path" "$(c claims)" "[autoclaim] src/hooked.rs"
   printf '%s' "$edit" | hook progress
   check "an edit renews the claim the guard made" "$(c activity)" "renew: [autoclaim] src/hooked.rs"
+  # A stop inside the continuation the distill hook caused may follow new edits.
+  printf '{"session_id":"hk","stop_hook_active":true}' | hook release
+  absent "a stop during the distill continuation still releases" "$(c claims)" "[autoclaim]"
+  printf '%s' "$edit" | hook guard
+  printf '{"session_id":"hk","hook_event_name":"SessionEnd","reason":"other"}' | hook release
+  absent "ending the session releases its claims" "$(c claims)" "[autoclaim]"
 fi
 
 echo "==> Hive-mind: cross-session awareness (watch)"
