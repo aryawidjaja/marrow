@@ -1323,6 +1323,23 @@ fn detect_method(exe: &str, brew_semantic: bool, brew_keyword: bool) -> &'static
     }
 }
 
+/// What `marrow upgrade` says instead of refreshing the global setup; `None` where there is one.
+fn upgrade_note(base: &Path) -> Option<&'static str> {
+    if global_installed(base) {
+        None
+    } else if plugin_enabled(base) {
+        Some(
+            "Marrow runs from its Claude Code plugin here, which carries the hooks and the MCP server:\n\
+             nothing to rewire.",
+        )
+    } else {
+        Some(
+            "Marrow is set up per project here, so no hooks were changed. Run `marrow setup` in each\n\
+             project that uses it to refresh its hooks and MCP.",
+        )
+    }
+}
+
 /// `marrow upgrade`: detect the install method, run the matching updater, then refresh hooks + MCP
 /// so the user never has to remember the second step.
 pub fn upgrade(out: &mut impl Write) -> Result<(), String> {
@@ -1387,16 +1404,14 @@ pub fn upgrade(out: &mut impl Write) -> Result<(), String> {
         .status();
     // Only a global install is refreshed here: `setup --global` on a project-only user would wire
     // every project on the machine and leave the wired ones running each hook twice.
-    if global_base().is_ok_and(|(base, _)| global_installed(&base)) {
-        writeln!(out, "\nRefreshing hooks and MCP...").ok();
-        let _ = Command::new("marrow").args(["setup", "--global"]).status();
-    } else {
-        writeln!(
-            out,
-            "\nMarrow is set up per project here, so no hooks were changed. Run `marrow setup` in each\n\
-             project that uses it to refresh its hooks and MCP."
-        )
-        .ok();
+    match global_base().ok().and_then(|(base, _)| upgrade_note(&base)) {
+        None => {
+            writeln!(out, "\nRefreshing hooks and MCP...").ok();
+            let _ = Command::new("marrow").args(["setup", "--global"]).status();
+        }
+        Some(note) => {
+            writeln!(out, "\n{note}").ok();
+        }
     }
     writeln!(
         out,
@@ -2157,6 +2172,21 @@ mod tests {
         // Wired before setup stamped a version: the hooks alone say so.
         fs::remove_file(global.join(".marrow-version")).unwrap();
         assert!(global_installed(&global));
+        assert!(upgrade_note(&global).is_none());
+        assert!(upgrade_note(&dir.path().join("none"))
+            .unwrap()
+            .contains("per project"));
+
+        // A plugin-only user has nothing to rewire, in any project.
+        let plugin = dir.path().join("plugin/.claude");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(
+            plugin.join("settings.json"),
+            r#"{"enabledPlugins":{"marrow@marrow":true}}"#,
+        )
+        .unwrap();
+        let note = upgrade_note(&plugin).unwrap();
+        assert!(note.contains("plugin") && !note.contains("each"), "{note}");
     }
 
     #[test]
