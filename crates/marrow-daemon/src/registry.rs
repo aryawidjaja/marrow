@@ -356,6 +356,11 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         })
         .map(|s| s.label)
         .collect();
+    // A live session keeps its label unless another live one holds it: the labels reserved
+    // below only limit new picks, or it would be renamed in the middle of a conversation.
+    let unrivalled = existing
+        .as_ref()
+        .is_some_and(|e| !taken.iter().any(|t| t.eq_ignore_ascii_case(&e.label)));
     // A member that is away is still known by its label in its rooms here: a newcomer taking it
     // would get the mail addressed to it, and it would come back renamed.
     {
@@ -380,9 +385,13 @@ pub fn register(conn: &mut Connection, a: RegisterArgs, now: i64) -> rusqlite::R
         .and_then(|l| clean_label(l, prefix, &slug));
     let keep = existing
         .as_ref()
-        .filter(|e| e.project == a.project && asked.is_none())
-        .map(|e| e.label.clone())
-        .filter(|l| !taken.iter().any(|t| t.eq_ignore_ascii_case(l)));
+        .filter(|e| {
+            let same = asked
+                .as_ref()
+                .is_none_or(|l| l.eq_ignore_ascii_case(&e.label));
+            e.project == a.project && same && unrivalled
+        })
+        .map(|e| e.label.clone());
     let (back_session, back_label) = back.unzip();
     // Its old label names its old project; elsewhere it is labelled afresh.
     // A numbered label (`codex-marrow-4`) is this project's too.
@@ -491,6 +500,35 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let c = crate::db::open(&t.path().join("d.db")).unwrap();
         (t, c)
+    }
+
+    /// A label reserved for an away member (a 1.0.2 newcomer took it before labels were
+    /// reserved) stops new picks only: the live session that holds it is not renamed.
+    #[test]
+    fn a_live_session_keeps_a_label_an_away_member_also_holds() {
+        let (_t, mut c) = db();
+        let mut named = args(Vendor::Codex, Some("Y"), None);
+        named.label = Some("headmaster".into());
+        let y = register(&mut c, named, 10).unwrap();
+        c.execute_batch(
+            "INSERT INTO rooms (room, project, created_at, last_ts) VALUES ('r_1', '/p', 1, 1);
+             INSERT INTO room_members (room, session, label) VALUES ('r_1', 's_x', 'codex-headmaster-p');
+             INSERT INTO retired VALUES ('codex', 'X', 's_x', 'codex-headmaster-p');",
+        )
+        .unwrap();
+        let again = register(&mut c, args(Vendor::Codex, Some("Y"), None), 20).unwrap();
+        assert_eq!((&again.session, &again.label), (&y.session, &y.label));
+        let mut same = args(Vendor::Codex, Some("Y"), None);
+        same.label = Some("headmaster".into());
+        assert_eq!(register(&mut c, same, 20).unwrap().label, y.label);
+        let new = register(&mut c, args(Vendor::Codex, Some("Z"), None), 20).unwrap();
+        assert_eq!(new.label, "codex-p");
+        let mut dup = args(Vendor::Codex, Some("Z"), None);
+        dup.label = Some("headmaster".into());
+        assert_eq!(
+            register(&mut c, dup, 30).unwrap().label,
+            "codex-headmaster-p-2"
+        );
     }
 
     #[test]
