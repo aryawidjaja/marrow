@@ -259,6 +259,23 @@ fn every_message_is_shown_once_and_never_lost() {
     assert!(n.contains("the release branch is cut"), "{n}");
     assert!(notice().is_none());
 
+    // A full window of mail the hook could only count ("+N more") is not acked away unread: each
+    // turn shows the next few, and the inbox keeps the rest.
+    for i in 0..205 {
+        ask(&format!("FYI note {i}"), false);
+    }
+    let n = notice().unwrap();
+    assert!(
+        n.contains("FYI note 0") && n.contains("more in mem_inbox"),
+        "{n}"
+    );
+    let n = notice().unwrap();
+    assert!(n.contains("FYI note 3") && !n.contains("FYI note 0"), "{n}");
+    assert!(
+        unread(&b_id).iter().any(|m| m.body == "FYI note 0"),
+        "the hook acked notes it only counted"
+    );
+
     // A Codex conversation the daemon let go (its window closed, it sat idle past its lease).
     // The next prompt typed into it brings it back with its session and its unread mail.
     let hook_only = WakeAddress::HookOnly;

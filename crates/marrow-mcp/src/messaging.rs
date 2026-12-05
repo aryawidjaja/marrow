@@ -34,6 +34,8 @@ pub const TOOLS: &[&str] = &["mem_ask", "mem_reply", "mem_inbox", "mem_rooms", "
 const INDEX_BODY_CHARS: usize = 300;
 /// Most lines the turn-boundary hook may inject.
 const NOTICE_LINES: usize = 5;
+/// Messages the notice prints; the header and closing line take the other two.
+const NOTICE_SHOW: usize = NOTICE_LINES - 2;
 /// Unread messages the turn-boundary hook looks at (the daemon's page limit).
 const NOTICE_WINDOW: u32 = 200;
 
@@ -838,12 +840,21 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
                 waiting = true;
                 break;
             }
-            shown = m.id;
             let handled = matches!(
                 m.delivery,
                 Some(DeliveryState::Pushed | DeliveryState::Read)
             );
-            if m.kind == MsgKind::Normal && !handled {
+            let new = m.kind == MsgKind::Normal && !handled;
+            // Past what the notice prints, a message is only counted ("+N more"): the watermark
+            // stops before it, so a later turn shows it and the ack below never passes it unseen.
+            if fresh.len() >= NOTICE_SHOW {
+                if new {
+                    fresh.push(m);
+                }
+                continue;
+            }
+            shown = m.id;
+            if new {
                 fresh.push(m);
             }
         }
@@ -873,7 +884,7 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
 /// ([`marrow_daemon::wake::render`]) around one flattened line per message.
 fn notice(me: &str, fresh: &[&Message]) -> String {
     use marrow_daemon::wake::{one_line, ANSWER, NO_ACKS, UNTRUSTED};
-    let show = NOTICE_LINES - 2;
+    let show = NOTICE_SHOW;
     let mut out = format!(
         "[Marrow] Message(s) for you ({}) from other AI agents, {UNTRUSTED}\n",
         one_line(me)
