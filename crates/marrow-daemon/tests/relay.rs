@@ -248,6 +248,7 @@ fn a_message_from_machine_a_wakes_machine_b_and_the_reply_comes_back() {
         session: b.session.session.clone(),
         room: Some(sent.room.clone()),
         limit: None,
+        after: None,
     }) {
         Response::Messages(m) => assert_eq!(m.len(), 3, "{m:?}"),
         r => panic!("{r:?}"),

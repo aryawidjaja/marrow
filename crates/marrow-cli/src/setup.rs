@@ -110,11 +110,14 @@ fn hook_settings(hook_dir: &str) -> String {
                 .flatten()
             {
                 if let Some(cmd) = hook.get("command").and_then(|c| c.as_str()) {
-                    let path = cmd.replace("$CLAUDE_PROJECT_DIR/.claude/hooks", &dir);
+                    let path = cmd
+                        .trim_matches('"')
+                        .replace("$CLAUDE_PROJECT_DIR/.claude/hooks", &dir);
+                    // Quoted: the shell would split a path with a space in it.
                     let value = if cfg!(windows) {
                         format!("bash \"{path}\"")
                     } else {
-                        path
+                        format!("\"{path}\"")
                     };
                     hook["command"] = serde_json::Value::String(value);
                 }
@@ -130,7 +133,8 @@ fn codex_server_block(bin_dir: &str) -> String {
     let cmd = if bin_dir.is_empty() {
         "marrow-mcp".to_string()
     } else {
-        format!("{bin_dir}/marrow-mcp")
+        // A Windows `\` would start an escape inside the TOML string and void the whole file.
+        format!("{bin_dir}/marrow-mcp").replace('\\', "/")
     };
     format!("[mcp_servers.marrow]\ncommand = \"{cmd}\"\nargs = [\"--root\", \".\"]\n")
 }
@@ -162,11 +166,18 @@ fn register_codex_mcp(
     Ok(())
 }
 
+/// The table a `[name]` header line opens, whatever whitespace or comment follows it.
+fn toml_header(line: &str) -> Option<&str> {
+    let line = line.split('#').next()?.trim();
+    line.strip_prefix('[')?.strip_suffix(']')
+}
+
 /// Replace an existing `[table]` section (header through to the next header, or EOF) with `block`.
 /// Returns `None` when the table isn't there, so the caller can append instead.
 fn replace_toml_table(content: &str, table: &str, block: &str) -> Option<String> {
-    let header = format!("[{table}]");
-    let start = content.lines().position(|l| l.trim() == header)?;
+    let start = content
+        .lines()
+        .position(|l| toml_header(l) == Some(table))?;
     let lines: Vec<&str> = content.lines().collect();
     let end = lines[start + 1..]
         .iter()
@@ -264,6 +275,12 @@ fn global_base() -> Result<(PathBuf, String), String> {
     Ok((base, label))
 }
 
+/// Are these the same directory? `--root .` run from home and a symlinked home both spell
+/// `~/.claude` differently from the user-level path.
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 fn read_settings(claude_dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).ok()?).ok()
 }
@@ -279,6 +296,12 @@ fn has_marrow_hooks(claude_dir: &Path) -> bool {
                 .flatten()
                 .any(is_marrow_group)
         })
+}
+
+/// Was `marrow setup --global` run on this user-level directory? Setup stamps its version there;
+/// installs older than the stamp are known by their hooks.
+fn global_installed(base: &Path) -> bool {
+    base.join(".marrow-version").is_file() || has_marrow_hooks(base)
 }
 
 /// Is the Marrow plugin enabled here (`"enabledPlugins": {"marrow@…": true}`)? The plugin ships
@@ -339,23 +362,43 @@ fn merge_hooks_into(existing: &str, marrow: &str) -> Option<String> {
     serde_json::to_string_pretty(&root).ok()
 }
 
-/// A hook group is "ours" if any of its commands references a Marrow hook script.
+/// The hook scripts setup registers, and the ones earlier releases did.
+const HOOK_SCRIPTS: [&str; 8] = [
+    "marrow-bootstrap.sh",
+    "marrow-guard.sh",
+    "marrow-progress.sh",
+    "marrow-watch.sh",
+    "marrow-distill.sh",
+    "marrow-release.sh",
+    "marrow-stop.sh",
+    "marrow-finished.sh",
+];
+
+/// A hook group is "ours" if any of its commands runs one of Marrow's hook scripts. Matching on
+/// the script itself, not on "marrow-" anywhere: the user's own hooks may live under a path such as
+/// `marrow-notes/`, and those must survive a re-run and an uninstall.
 fn is_marrow_group(group: &serde_json::Value) -> bool {
+    let ours = |command: &str| {
+        let command = command.trim_end_matches('"');
+        HOOK_SCRIPTS.iter().any(|script| {
+            command
+                .strip_suffix(script)
+                .is_some_and(|dir| dir.ends_with("/hooks/"))
+        })
+    };
     group
         .get("hooks")
         .and_then(|h| h.as_array())
         .is_some_and(|hs| {
-            hs.iter().any(|h| {
-                h.get("command")
-                    .and_then(|c| c.as_str())
-                    .is_some_and(|c| c.contains("marrow-"))
-            })
+            hs.iter()
+                .any(|h| h.get("command").and_then(|c| c.as_str()).is_some_and(ours))
         })
 }
 
 /// Run `marrow setup`. Without `global`, it wires this project's `.claude`; with `global`, it wires
 /// the user-level `~/.claude` so every project is hands-free.
 pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String> {
+    let root = &std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
     let bin_dir = current_bin_dir();
 
     // Where Claude Code config lives, and which CLAUDE.md gets the guidance block.
@@ -372,27 +415,33 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         )
     };
 
-    // The hook path written into settings.json. Project setup uses the project-relative
-    // $CLAUDE_PROJECT_DIR; global setup must point at the absolute ~/.claude/hooks so every project
-    // fires the globally-installed scripts (not a per-project copy that may not exist).
-    let settings_hook_dir = if global {
-        base.join("hooks").to_string_lossy().into_owned()
-    } else {
-        "$CLAUDE_PROJECT_DIR/.claude/hooks".to_string()
-    };
-
     // Every hook must run exactly once per event, or the briefing is injected twice and every edit
     // is recorded twice. Claude Code runs user, project and plugin hooks together, so register
     // them at one level only: the plugin if it is enabled, else the global install, else here.
     let project_dir = root.join(".claude");
     let user_dir = claude_home();
-    let plugin = plugin_enabled(&project_dir) || user_dir.as_deref().is_some_and(plugin_enabled);
+    // The hook path written into settings.json. Project setup uses the project-relative
+    // $CLAUDE_PROJECT_DIR; global setup must point at the absolute ~/.claude/hooks so every project
+    // fires the globally-installed scripts (not a per-project copy that may not exist). Setup run
+    // in the home directory writes that same user-level file, so it gets the absolute path too.
+    // Created first: a directory that does not exist yet cannot be resolved through a symlink.
+    let _ = fs::create_dir_all(&base);
+    let at_user_level = user_dir.as_deref().is_some_and(|d| same_dir(d, &base));
+    let settings_hook_dir = if global || at_user_level {
+        base.join("hooks").to_string_lossy().into_owned()
+    } else {
+        "$CLAUDE_PROJECT_DIR/.claude/hooks".to_string()
+    };
+    // A plugin enabled in this project only covers this project, not what a global setup is for.
+    let project_plugin = plugin_enabled(&project_dir);
+    let user_plugin = user_dir.as_deref().is_some_and(plugin_enabled);
+    let plugin = (!global && project_plugin) || user_plugin;
     let hooks_elsewhere = if plugin {
         Some("the Marrow plugin")
     } else if !global
         && user_dir
             .as_deref()
-            .is_some_and(|d| d != project_dir && has_marrow_hooks(d))
+            .is_some_and(|d| !same_dir(d, &project_dir) && has_marrow_hooks(d))
     {
         Some("your global setup")
     } else {
@@ -409,25 +458,46 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         hooks_elsewhere,
         out,
     )?;
-    if global && base != project_dir && drop_marrow_hooks(&project_dir) {
+    // Only once the hooks do run from elsewhere: an unparseable global settings.json got a sidecar.
+    if global
+        && (plugin || has_marrow_hooks(&base))
+        && !same_dir(&base, &project_dir)
+        && drop_marrow_hooks(&project_dir)
+    {
         writeln!(
             out,
             "  settings    -> removed this project's own Marrow hooks from .claude/settings.json (the global ones cover it)"
         )
         .ok();
     }
-    if plugin {
+    if user_plugin {
         // The plugin declares the server itself (`mcpServers` in its plugin.json). A registration left
         // by an earlier setup names the same binary by another path, so Claude Code would not
         // recognise it as a duplicate and would load the tools twice.
-        unregister_mcp();
+        unregister_mcp(&["local", "project", "user"]);
         writeln!(
             out,
             "  mcp         -> provided by the Marrow plugin; setup's own registration removed so it loads once"
         )
         .ok();
+    } else if plugin {
+        // Other projects rely on the user-scope registration: it is neither added nor removed.
+        // This project's own registrations would only load the tools a second time here.
+        unregister_mcp(&["local", "project"]);
+        writeln!(
+            out,
+            "  mcp         -> provided by the Marrow plugin in this project; if Marrow is also registered\n                 for all projects, its tools load twice here: enable the plugin globally instead"
+        )
+        .ok();
     } else {
         register_mcp(&bin_dir, out);
+        if project_plugin {
+            writeln!(
+                out,
+                "  note        -> this project enables the Marrow plugin itself, so hooks and tools may load twice here;\n                 enable the plugin globally instead, or disable it in this project"
+            )
+            .ok();
+        }
     }
 
     // Codex reads neither `.claude/` nor CLAUDE.md, so it needs its own MCP registration and its
@@ -445,7 +515,19 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
             (root.join(".codex"), ".codex".to_string())
         };
         register_codex_mcp(&bin_dir, &codex_dir, &codex_label, out)?;
-        crate::codex_hooks::install(&codex_dir, &bin_dir, &codex_label, out)?;
+        let wired = crate::codex_hooks::install(&codex_dir, &bin_dir, &codex_label, out)?;
+        let project_codex = root.join(".codex");
+        if global
+            && wired
+            && !same_dir(&codex_dir, &project_codex)
+            && crate::codex_hooks::uninstall(&project_codex)?
+        {
+            writeln!(
+                out,
+                "  codex hooks -> removed this project's own Marrow hooks from .codex/hooks.json (the global ones cover it)"
+            )
+            .ok();
+        }
         let project_md = root.join("AGENTS.md");
         if global {
             let global_md = codex_dir.join("AGENTS.md");
@@ -458,7 +540,7 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
                 .ok();
             }
         } else if !has_block(&project_md)
-            && user_dir.is_some_and(|d| d != codex_dir && has_block(&d.join("AGENTS.md")))
+            && user_dir.is_some_and(|d| has_block(&d.join("AGENTS.md")))
         {
             // Codex reads the global and the project AGENTS.md together: one copy is enough.
             writeln!(out, "  codex guide -> provided by your global setup").ok();
@@ -868,6 +950,7 @@ pub fn uninstall(
     purge: bool,
     out: &mut impl Write,
 ) -> Result<(), String> {
+    let root = &std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
     let (base, claude_md, label) = if global {
         let (base, label) = global_base()?;
         let claude_md = base.join("CLAUDE.md");
@@ -940,11 +1023,11 @@ pub fn uninstall(
     } else {
         Some(root.join(".codex"))
     };
-    let mut guides = vec![
-        (claude_md, "CLAUDE.md".to_string()),
-        (root.join("AGENTS.md"), "AGENTS.md".to_string()),
-    ];
-    if let Some(dir) = codex_dir.as_deref().filter(|_| global) {
+    // Each scope clears its own guidance: a global uninstall leaves this project's AGENTS.md alone.
+    let mut guides = vec![(claude_md, "CLAUDE.md".to_string())];
+    if !global {
+        guides.push((root.join("AGENTS.md"), "AGENTS.md".to_string()));
+    } else if let Some(dir) = codex_dir.as_deref() {
         let label = format!("{}/AGENTS.md", codex_home_label(dir));
         guides.push((dir.join("AGENTS.md"), label));
     }
@@ -968,8 +1051,14 @@ pub fn uninstall(
 
     let mut mcp_removed = false;
     // Unit tests call this function directly and must never unregister the developer's own server.
+    // The user-scope server is the global install's when there is one: taking it from here would
+    // break Marrow in every other project.
+    let keep_user =
+        !global && claude_home().is_some_and(|d| !same_dir(&d, &base) && global_installed(&d));
     let scopes: &[&str] = if cfg!(test) {
         &[]
+    } else if keep_user {
+        &["local", "project"]
     } else {
         &["local", "project", "user"]
     };
@@ -983,6 +1072,13 @@ pub fn uninstall(
         }
     }
     report(out, "mcp", mcp_removed, "claude mcp remove marrow");
+    if keep_user {
+        writeln!(
+            out,
+            "  mcp         -> kept: the user-scope server (your global setup uses it)"
+        )
+        .ok();
+    }
 
     let mut codex_removed = false;
     let mut codex_hooks_removed = false;
@@ -1082,18 +1178,25 @@ fn strip_block(content: &str) -> Option<String> {
     Some(out)
 }
 
-/// `None` when the table isn't there.
+/// Remove `[table]` and its `[table.*]` subtables. `None` when the table isn't there.
 fn remove_toml_table(content: &str, table: &str) -> Option<String> {
-    let header = format!("[{table}]");
-    let lines: Vec<&str> = content.lines().collect();
-    let start = lines.iter().position(|l| l.trim() == header)?;
-    let end = lines[start + 1..]
-        .iter()
-        .position(|l| l.trim_start().starts_with('['))
-        .map(|i| start + 1 + i)
-        .unwrap_or(lines.len());
-    let mut kept: Vec<&str> = lines[..start].to_vec();
-    kept.extend_from_slice(&lines[end..]);
+    let mut kept: Vec<&str> = Vec::new();
+    let (mut found, mut skipping) = (false, false);
+    for line in content.lines() {
+        if line.trim_start().starts_with('[') {
+            skipping = toml_header(line).is_some_and(|h| {
+                h.strip_prefix(table)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            });
+            found |= skipping;
+        }
+        if !skipping {
+            kept.push(line);
+        }
+    }
+    if !found {
+        return None;
+    }
     let joined = kept.join("\n");
     let trimmed = joined.trim();
     Some(if trimmed.is_empty() {
@@ -1120,8 +1223,8 @@ const CLAUDE_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// Remove `marrow` from Claude Code's MCP config at every scope. False when the `claude` CLI is
 /// missing or did not answer in time.
-fn unregister_mcp() -> bool {
-    ["local", "project", "user"].into_iter().all(|scope| {
+fn unregister_mcp(scopes: &[&str]) -> bool {
+    scopes.iter().all(|scope| {
         let mut command = Command::new("claude");
         command.args(["mcp", "remove", "marrow", "-s", scope]);
         matches!(
@@ -1143,7 +1246,7 @@ fn register_mcp(bin_dir: &str, out: &mut impl Write) {
     // a local entry) would otherwise shadow the user-scope one with a stale path (e.g. an old cargo
     // build), showing "Failed to connect".
     let timeout = CLAUDE_TIMEOUT;
-    let responsive = unregister_mcp();
+    let responsive = unregister_mcp(&["local", "project", "user"]);
     let mut add = Command::new("claude");
     add.args([
         "mcp", "add", "marrow", "-s", "user", "--", &mcp_bin, "--root", ".",
@@ -1240,6 +1343,23 @@ fn detect_method(exe: &str, brew_semantic: bool, brew_keyword: bool) -> &'static
     }
 }
 
+/// What `marrow upgrade` says instead of refreshing the global setup; `None` where there is one.
+fn upgrade_note(base: &Path) -> Option<&'static str> {
+    if global_installed(base) {
+        None
+    } else if plugin_enabled(base) {
+        Some(
+            "Marrow runs from its Claude Code plugin here, which carries the hooks and the MCP server:\n\
+             nothing to rewire.",
+        )
+    } else {
+        Some(
+            "Marrow is set up per project here, so no hooks were changed. Run `marrow setup` in each\n\
+             project that uses it to refresh its hooks and MCP.",
+        )
+    }
+}
+
 /// `marrow upgrade`: detect the install method, run the matching updater, then refresh hooks + MCP
 /// so the user never has to remember the second step.
 pub fn upgrade(out: &mut impl Write) -> Result<(), String> {
@@ -1302,8 +1422,17 @@ pub fn upgrade(out: &mut impl Write) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    writeln!(out, "\nRefreshing hooks and MCP...").ok();
-    let _ = Command::new("marrow").args(["setup", "--global"]).status();
+    // Only a global install is refreshed here: `setup --global` on a project-only user would wire
+    // every project on the machine and leave the wired ones running each hook twice.
+    match global_base().ok().and_then(|(base, _)| upgrade_note(&base)) {
+        None => {
+            writeln!(out, "\nRefreshing hooks and MCP...").ok();
+            let _ = Command::new("marrow").args(["setup", "--global"]).status();
+        }
+        Some(note) => {
+            writeln!(out, "\n{note}").ok();
+        }
+    }
     writeln!(
         out,
         "\nUpgraded. Restart Claude Code to load the new version."
@@ -1853,8 +1982,231 @@ mod tests {
                 "windows must invoke the hook through bash"
             );
         } else {
-            assert_eq!(command, bootstrap);
+            assert_eq!(command, format!("\"{bootstrap}\""));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_commands_survive_spaces_in_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("my project");
+        let base = root.join(".claude");
+        let global_dir = base.join("hooks").to_string_lossy().into_owned();
+        for hook_dir in ["$CLAUDE_PROJECT_DIR/.claude/hooks", global_dir.as_str()] {
+            let mut out = Vec::new();
+            install(
+                &base,
+                &root.join("CLAUDE.md"),
+                None,
+                "",
+                ".claude",
+                hook_dir,
+                None,
+                &mut out,
+            )
+            .unwrap();
+            let doc = read_settings(&base).unwrap();
+            // The distill hook is the one that exits before it needs marrow or stdin.
+            let command = doc["hooks"]["Stop"][0]["hooks"][1]["command"]
+                .as_str()
+                .unwrap();
+            assert!(command.contains("marrow-distill.sh"), "{command}");
+            let ran = Command::new("sh")
+                .args(["-c", command])
+                .env("CLAUDE_PROJECT_DIR", &root)
+                .env("MARROW_AUTODISTILL", "0")
+                .stdin(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(ran.success(), "the shell could not run: {command}");
+        }
+    }
+
+    #[test]
+    fn claims_are_released_when_the_session_ends() {
+        // Stop does not fire for a session that is interrupted or closed mid-turn.
+        for registration in [
+            SETTINGS,
+            include_str!("../../../plugins/marrow/hooks/hooks.json"),
+        ] {
+            let doc: serde_json::Value = serde_json::from_str(registration).unwrap();
+            let command = doc["hooks"]["SessionEnd"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(command.contains("marrow-release.sh"), "{registration}");
+        }
+    }
+
+    #[test]
+    fn codex_config_takes_a_windows_path() {
+        // A backslash starts an escape in a TOML basic string: `\U` made Codex reject the whole file.
+        let block = codex_server_block(r"C:\Users\me\.cargo\bin");
+        assert!(
+            block.contains("command = \"C:/Users/me/.cargo/bin/marrow-mcp\""),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn only_marrows_own_hook_commands_count_as_marrows() {
+        let group =
+            |command: &str| serde_json::json!({"hooks": [{"type": "command", "command": command}]});
+        // The user's own hooks, in a directory or worktree that happens to be named after Marrow.
+        for theirs in [
+            "/home/u/marrow-notes/say-done.sh",
+            "/work/marrow-fix/scripts/lint.sh",
+            "echo marrow-guard.sh is slow today",
+            "my-own-linter",
+        ] {
+            assert!(!is_marrow_group(&group(theirs)), "{theirs}");
+        }
+        // Every form setup has written: bare, quoted, absolute, through bash, and retired scripts.
+        for ours in [
+            "$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-guard.sh",
+            "\"$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-release.sh\"",
+            "/home/u/.claude/hooks/marrow-bootstrap.sh",
+            "\"/work/marrow-fix/.claude/hooks/marrow-watch.sh\"",
+            "bash \"C:/Users/me/.claude/hooks/marrow-progress.sh\"",
+            "$CLAUDE_PROJECT_DIR/.claude/hooks/marrow-stop.sh",
+        ] {
+            assert!(is_marrow_group(&group(ours)), "{ours}");
+        }
+
+        let mine = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/home/u/marrow-notes/say-done.sh"}]}]}}"#;
+        let merged = merge_hooks_into(mine, &hook_settings("/home/u/.claude/hooks")).unwrap();
+        let again = merge_hooks_into(&merged, &hook_settings("/home/u/.claude/hooks")).unwrap();
+        assert_eq!(merged, again);
+        let stripped = strip_hooks_from(&again).unwrap();
+        assert!(stripped.contains("marrow-notes/say-done.sh"), "{stripped}");
+        assert!(!stripped.contains("marrow-guard.sh"), "{stripped}");
+    }
+
+    #[test]
+    fn codex_table_edits_tolerate_comments_and_subtables() {
+        let existing = "[mcp_servers.marrow] # memory\ncommand = \"/old/marrow-mcp\"\n\n[mcp_servers.marrow.env]\nMARROW_HOME = \"/x\"\n\n[ui]\ntheme = \"dark\"\n";
+        let block = codex_server_block("/new");
+        let updated = replace_toml_table(existing, "mcp_servers.marrow", &block)
+            .expect("a header with a trailing comment is still the table");
+        assert_eq!(
+            updated.matches("[mcp_servers.marrow]").count(),
+            1,
+            "{updated}"
+        );
+        assert!(
+            updated.contains("/new/marrow-mcp") && !updated.contains("/old/"),
+            "{updated}"
+        );
+
+        // Uninstall takes the subtables too: one left behind is a server entry with no command.
+        let removed = remove_toml_table(existing, "mcp_servers.marrow").unwrap();
+        assert_eq!(removed, "[ui]\ntheme = \"dark\"\n");
+        // A neighbour that only shares the prefix is not ours.
+        let neighbour = "[mcp_servers.marrow-notes]\ncommand = \"x\"\n";
+        assert!(remove_toml_table(neighbour, "mcp_servers.marrow").is_none());
+    }
+
+    #[test]
+    fn every_hook_finds_the_binary_the_same_way() {
+        // The plugin's copies are not patched by `with_bin_dir`: a curl or Homebrew install has to be
+        // found by the script's own lookup, in every hook and not only the bootstrap.
+        let lookup = |hook: &str| {
+            hook.lines()
+                .filter(|l| l.starts_with("[ -z \"$marrow\" ] && [ -x "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let want = lookup(BOOTSTRAP);
+        for dir in ["/opt/homebrew/bin", "$HOME/.cargo/bin", "$HOME/.local/bin"] {
+            assert!(want.contains(dir), "{want}");
+        }
+        for hook in [GUARD, PROGRESS, WATCH, RELEASE] {
+            assert_eq!(lookup(hook), want);
+            assert_ne!(
+                with_bin_dir(hook, "/opt/x"),
+                hook,
+                "setup can still add its own dir"
+            );
+        }
+        for (ours, plugins) in [
+            (
+                BOOTSTRAP,
+                include_str!("../../../plugins/marrow/hooks/marrow-bootstrap.sh"),
+            ),
+            (
+                GUARD,
+                include_str!("../../../plugins/marrow/hooks/marrow-guard.sh"),
+            ),
+            (
+                PROGRESS,
+                include_str!("../../../plugins/marrow/hooks/marrow-progress.sh"),
+            ),
+            (
+                WATCH,
+                include_str!("../../../plugins/marrow/hooks/marrow-watch.sh"),
+            ),
+            (
+                DISTILL,
+                include_str!("../../../plugins/marrow/hooks/marrow-distill.sh"),
+            ),
+            (
+                RELEASE,
+                include_str!("../../../plugins/marrow/hooks/marrow-release.sh"),
+            ),
+        ] {
+            assert_eq!(ours, plugins, "the plugin ships the same hook scripts");
+        }
+    }
+
+    #[test]
+    fn upgrade_refreshes_global_only_where_global_was_set_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("home/.claude");
+        let project = dir.path().join("proj/.claude");
+        let mut out = Vec::new();
+        // A project-only user: nothing of Marrow's at user level.
+        install(
+            &project,
+            &dir.path().join("proj/CLAUDE.md"),
+            None,
+            "",
+            ".claude",
+            "$CLAUDE_PROJECT_DIR/.claude/hooks",
+            None,
+            &mut out,
+        )
+        .unwrap();
+        assert!(!global_installed(&global));
+        install(
+            &global,
+            &global.join("CLAUDE.md"),
+            None,
+            "",
+            "~/.claude",
+            &global.join("hooks").to_string_lossy(),
+            None,
+            &mut out,
+        )
+        .unwrap();
+        assert!(global_installed(&global));
+        // Wired before setup stamped a version: the hooks alone say so.
+        fs::remove_file(global.join(".marrow-version")).unwrap();
+        assert!(global_installed(&global));
+        assert!(upgrade_note(&global).is_none());
+        assert!(upgrade_note(&dir.path().join("none"))
+            .unwrap()
+            .contains("per project"));
+
+        // A plugin-only user has nothing to rewire, in any project.
+        let plugin = dir.path().join("plugin/.claude");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(
+            plugin.join("settings.json"),
+            r#"{"enabledPlugins":{"marrow@marrow":true}}"#,
+        )
+        .unwrap();
+        let note = upgrade_note(&plugin).unwrap();
+        assert!(note.contains("plugin") && !note.contains("each"), "{note}");
     }
 
     #[test]

@@ -200,13 +200,15 @@ impl Daemon {
     /// A Codex thread can only be pushed through the app-server that has it open. Codex also
     /// runs threads in other processes (an IDE extension's own app-server); asked to wake one of
     /// those, the shared app-server would load its own copy and run the turn where nobody sees
-    /// it. Such a session is delivered to at its turn boundary instead.
+    /// it. Such a session is delivered to at its turn boundary instead. An app-server that does
+    /// not answer has not said so: the address is kept, or [`Self::sweep_codex`] would never
+    /// look at the session again.
     fn pushable(&self, wake: WakeAddress) -> WakeAddress {
         match &wake {
             WakeAddress::CodexAppServer { socket, thread_id }
                 if self.wake_log.is_none()
-                    && !wake::codex::loaded_threads(socket)
-                        .is_some_and(|open| open.contains(thread_id)) =>
+                    && wake::codex::loaded_threads(socket)
+                        .is_some_and(|open| !open.contains(thread_id)) =>
             {
                 WakeAddress::HookOnly
             }
@@ -347,8 +349,9 @@ impl Daemon {
                 session,
                 room,
                 limit,
+                after,
             } => self
-                .inbox(&session, room.as_deref(), limit)
+                .inbox(&session, room.as_deref(), limit, after)
                 .map(Response::Messages),
             Request::Ack { session, until } => self
                 .ack(&session, until)
@@ -386,8 +389,9 @@ impl Daemon {
     pub fn send(&self, r: SendRequest) -> Res<(SendReceipt, Vec<WakeJob>)> {
         /// Whether `asker` is waiting on `responder` in `room`: the latest thing it said there
         /// asked for a reply, and `responder` has posted nothing there since, apart from `msg`
-        /// itself. Its acknowledgements say nothing: thanking one agent for its answer does not
-        /// take the question back from the others.
+        /// itself. Acknowledgements say nothing, on either side: thanking one agent for its
+        /// answer does not take the question back from the others, and a responder's "got it"
+        /// is not yet its answer.
         fn awaits_answer(
             tx: &Transaction,
             room: &str,
@@ -411,7 +415,8 @@ impl Daemon {
             let answered: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM messages
-                     WHERE room = ?1 AND from_session = ?2 AND id > ?3 AND id <> ?4)",
+                     WHERE room = ?1 AND from_session = ?2 AND id > ?3 AND id <> ?4
+                     AND kind = 'normal')",
                     params![room, responder, asked, msg],
                     |x| x.get(0),
                 )
@@ -611,7 +616,10 @@ impl Daemon {
                 rows.collect::<rusqlite::Result<_>>().map_err(db_err)?
             };
             for m in members {
-                let s = registry::get(&tx, &m).map_err(db_err)?;
+                // A member now registered in another project can no longer read this room.
+                let s = registry::get(&tx, &m)
+                    .map_err(db_err)?
+                    .filter(|s| s.project == r.project);
                 if let Some(s) = registry::live(&tx, s, t).map_err(db_err)? {
                     recips.push(s);
                 }
@@ -892,7 +900,13 @@ impl Daemon {
     /// Unread mail, or one room's history. History is for members only: a session must belong to
     /// the room and be registered in the room's project. `human` (the dashboard/CLI, i.e. the
     /// person who owns this 0600 socket) may read any room.
-    fn inbox(&self, session: &str, room: Option<&str>, limit: Option<u32>) -> Res<Vec<Message>> {
+    fn inbox(
+        &self,
+        session: &str,
+        room: Option<&str>,
+        limit: Option<u32>,
+        after: Option<i64>,
+    ) -> Res<Vec<Message>> {
         let c = self.conn();
         if let (Some(room), false) = (room, session == "human") {
             let member = c
@@ -909,7 +923,7 @@ impl Daemon {
                 return Err(format!("not a member of room `{room}`"));
             }
         }
-        Self::read_messages(&c, session, room, limit).map_err(db_err)
+        Self::read_messages(&c, session, room, limit, after).map_err(db_err)
     }
 
     fn read_messages(
@@ -917,6 +931,7 @@ impl Daemon {
         session: &str,
         room: Option<&str>,
         limit: Option<u32>,
+        after: Option<i64>,
     ) -> rusqlite::Result<Vec<Message>> {
         let limit = limit.unwrap_or(50).clamp(1, 200);
         let _ = registry::touch(c, session, now());
@@ -936,16 +951,24 @@ impl Daemon {
                 v.reverse();
                 v
             }
+            // Only the project the session is in now: it can neither read in full nor answer a
+            // room of another one. That mail is hidden, not gone: `ack` leaves it unread, so it
+            // is listed again (below the cursor too) once the session is back there.
             None => {
                 let mut st = c.prepare(&format!(
                     "{SEL}, d.state,
                         d.state = 'recorded' AND d.note = 'waking' AND COALESCE(d.woke_at, 0) >= ?3
                      {FROM} JOIN deliveries d ON d.msg_id = m.id AND d.session = ?1
-                     WHERE m.id > COALESCE((SELECT until FROM cursors WHERE session = ?1), 0)
+                     WHERE m.project = (SELECT project FROM sessions WHERE session = ?1)
+                       AND m.id > ?4 AND (d.state <> 'read' OR m.id >
+                        COALESCE((SELECT until FROM cursors WHERE session = ?1), 0))
                      ORDER BY m.id LIMIT ?2"
                 ))?;
                 let pending = now() - WAKE_PENDING_SECS;
-                let rows = st.query_map(params![session, limit, pending], msg_row)?;
+                let rows = st.query_map(
+                    params![session, limit, pending, after.unwrap_or(0)],
+                    msg_row,
+                )?;
                 rows.collect::<rusqlite::Result<_>>()?
             }
         };
@@ -955,25 +978,20 @@ impl Daemon {
     fn ack(&self, session: &str, until: i64) -> rusqlite::Result<()> {
         let mut c = self.conn();
         let tx = c.transaction()?;
-        let old: i64 = tx
-            .query_row(
-                "SELECT until FROM cursors WHERE session = ?1",
-                params![session],
-                |x| x.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        if until > old {
-            tx.execute(
-                "INSERT INTO cursors (session, until) VALUES (?1, ?2)
-                 ON CONFLICT(session) DO UPDATE SET until = ?2",
-                params![session, until],
-            )?;
-            tx.execute(
-                "UPDATE deliveries SET state = 'read' WHERE session = ?1 AND msg_id > ?2 AND msg_id <= ?3",
-                params![session, old, until],
-            )?;
-        }
+        tx.execute(
+            "INSERT INTO cursors (session, until) VALUES (?1, ?2)
+             ON CONFLICT(session) DO UPDATE SET until = MAX(until, ?2)",
+            params![session, until],
+        )?;
+        // Not only above the old cursor: mail of this project that came while the session was in
+        // another one sits below the cursor it moved there.
+        tx.execute(
+            "UPDATE deliveries SET state = 'read'
+             WHERE session = ?1 AND msg_id <= ?2 AND state <> 'read'
+               AND msg_id IN (SELECT id FROM messages WHERE project =
+                  (SELECT project FROM sessions WHERE session = ?1))",
+            params![session, until],
+        )?;
         tx.commit()
     }
 
@@ -1048,7 +1066,7 @@ impl Daemon {
             let unread: u64 = match session {
                 Some(s) => c.query_row(
                     "SELECT COUNT(*) FROM deliveries d JOIN messages m ON m.id = d.msg_id
-                     WHERE d.session = ?1 AND m.room = ?2 AND d.msg_id > ?3",
+                     WHERE d.session = ?1 AND m.room = ?2 AND (d.msg_id > ?3 OR d.state <> 'read')",
                     params![s, room, cursor],
                     |x| x.get::<_, i64>(0).map(|n| n.max(0) as u64),
                 )?,
@@ -1323,9 +1341,19 @@ mod tests {
     }
 
     fn reg(d: &Daemon, vendor: Vendor, ext: &str, wake: WakeAddress) -> SessionInfo {
+        reg_in(d, "/p", vendor, ext, wake)
+    }
+
+    fn reg_in(
+        d: &Daemon,
+        project: &str,
+        vendor: Vendor,
+        ext: &str,
+        wake: WakeAddress,
+    ) -> SessionInfo {
         match d.handle(Request::Register {
             vendor,
-            project: "/p".into(),
+            project: project.into(),
             label: None,
             agent_pid: None,
             external_id: Some(ext.into()),
@@ -1393,6 +1421,7 @@ mod tests {
             session: s.into(),
             room: None,
             limit: None,
+            after: None,
         }) {
             Response::Messages(m) => m,
             r => panic!("{r:?}"),
@@ -1468,6 +1497,7 @@ mod tests {
             session: a.session.clone(),
             room: Some(r.room),
             limit: None,
+            after: None,
         }) {
             Response::Messages(m) => m,
             r => panic!("{r:?}"),
@@ -1839,6 +1869,7 @@ mod tests {
                 session: s.into(),
                 room: Some(r.room.clone()),
                 limit: None,
+                after: None,
             })
         };
         assert!(matches!(hist(&b.session), Response::Messages(m) if m.len() == 1));
@@ -1952,7 +1983,7 @@ mod tests {
             .unwrap()
             .iter()
             .any(|f| f["params"]["threadId"] == "thread-b"));
-        assert!(t.d.inbox(&b.session, None, None).unwrap().is_empty());
+        assert!(t.d.inbox(&b.session, None, None, None).unwrap().is_empty());
 
         // A's window closes; the app-server, and so A's agent pid, lives on. The message must
         // not be pushed (that would load the thread and run a turn nobody sees): it stays
@@ -1979,12 +2010,26 @@ mod tests {
         open.lock().unwrap().push("thread-a".into());
         let back = codex("thread-a");
         assert_eq!((&back.session, &back.label), (&a.session, &a.label));
-        let unread = t.d.inbox(&a.session, None, None).unwrap();
+        let unread = t.d.inbox(&a.session, None, None, None).unwrap();
         let waiting = unread.iter().find(|m| m.body == "and the migration?");
         assert_eq!(waiting.unwrap().delivery, Some(DeliveryState::Recorded));
 
         // A thread this app-server does not host (an IDE's own) gets no push address at all.
         assert_eq!(codex("thread-elsewhere").wake, WakeAddress::HookOnly);
+    }
+
+    /// An app-server that does not answer has not said the thread is elsewhere: the
+    /// session keeps its push address, and with it the sweep that ends it when its window closes.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_server_that_does_not_answer_does_not_cost_a_codex_session_its_push_address() {
+        let t = daemon(Limits::default());
+        let wake = WakeAddress::CodexAppServer {
+            socket: "/nonexistent/marrow-test-app-server.sock".into(),
+            thread_id: "thread-a".into(),
+        };
+        let a = reg(&t.d, Vendor::Codex, "thread-a", wake.clone());
+        assert_eq!(a.wake, wake);
     }
 
     // ---- Scenario tests: several sessions of several vendors, lifecycles, restarts, hostile input.
@@ -2010,7 +2055,7 @@ mod tests {
     }
 
     fn unread(d: &Daemon, session: &str) -> Vec<Message> {
-        d.inbox(session, None, Some(200)).unwrap()
+        d.inbox(session, None, Some(200), None).unwrap()
     }
 
     fn in_room(from: &str, room: &str, body: &str) -> SendRequest {
@@ -2210,7 +2255,7 @@ mod tests {
         assert_eq!(mail_rooms(&x2), set(&[&k1.room, &k3.room]));
         assert_eq!(mail_rooms(&x1), set(&[&k1.room, &k2.room]));
         assert_eq!(mail_rooms(&c2), set(&[&k1.room, &k2.room, &k3.room]));
-        assert!(d.inbox(&c1.session, Some(&k2.room), None).is_err());
+        assert!(d.inbox(&c1.session, Some(&k2.room), None, None).is_err());
     }
 
     /// Thanking the first agent to answer does not take the question back: the next agent's
@@ -2244,6 +2289,27 @@ mod tests {
         )
         .is_empty());
         assert!(fyi(&b.session, "The dev ones rotate on Friday").is_empty());
+    }
+
+    /// "Got it" is not the answer: the answer that follows it still wakes the asker.
+    #[test]
+    fn an_acknowledgement_does_not_use_up_the_answer_wake() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
+        let (q, _) =
+            t.d.send(msg(&a.session, &[&b.session], "Which branch has the fix"))
+                .unwrap();
+        let fyi = |body: &str| {
+            let mut m = in_room(&b.session, &q.room, body);
+            m.expects_reply = false;
+            woken(&t.d.send(m).unwrap().1)
+        };
+        assert!(fyi("Got it, thanks").is_empty());
+        assert_eq!(
+            fyi("It is on fix/parser, two commits ahead of main"),
+            std::slice::from_ref(&a.session)
+        );
     }
 
     /// A Codex window closes while its question is being answered. The answer must be its mail
@@ -2303,6 +2369,105 @@ mod tests {
             std::slice::from_ref(&a.session),
             "its follow-up wakes"
         );
+    }
+
+    /// A member that re-registered under another project cannot read or answer its old room:
+    /// what is said to the whole room must not wake it.
+    #[test]
+    fn a_member_that_moved_projects_is_not_woken_for_its_old_room() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
+        let (q, _) =
+            t.d.send(msg(&a.session, &[&b.label], "Is the schema final"))
+                .unwrap();
+        let moved = reg_in(&t.d, "/q", Vendor::Codex, "b", sock("b"));
+        assert_eq!(moved.session, b.session);
+        let (r, jobs) =
+            t.d.send(in_room(
+                &a.session,
+                &q.room,
+                "And which migration applies it",
+            ))
+            .unwrap();
+        assert!(jobs.is_empty() && r.deliveries.is_empty(), "{r:?}");
+        // Its window closes, and the room goes on. Back in /q it cannot read that room, so its
+        // unread inbox does not list what was said there...
+        t.d.handle(Request::Unregister {
+            session: b.session.clone(),
+        });
+        let (kept, _) =
+            t.d.send(in_room(&a.session, &q.room, "Does it need a backfill"))
+                .unwrap();
+        reg_in(&t.d, "/q", Vendor::Codex, "b", sock("b"));
+        let c = reg_in(&t.d, "/q", Vendor::ClaudeCode, "c", sock("c"));
+        let mut m = msg(&c.session, &[&b.session], "Is the q build green");
+        m.project = "/q".into();
+        let (here, _) = t.d.send(m).unwrap();
+        let ids = |d: &Daemon| {
+            unread(d, &b.session)
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&t.d), vec![here.msg_id]);
+        // ...and acking there does not mark it read: it is unread again back in /p.
+        t.d.ack(&b.session, here.msg_id).unwrap();
+        assert!(ids(&t.d).is_empty());
+        reg(&t.d, Vendor::Codex, "b", sock("b"));
+        assert_eq!(ids(&t.d), vec![q.msg_id, kept.msg_id]);
+        let rooms = t.d.rooms(Some(&b.session), "/p", None).unwrap();
+        assert_eq!(rooms[0].unread, 2, "{rooms:?}");
+        // Below the cursor the /q ack left, and still ackable.
+        t.d.ack(&b.session, kept.msg_id).unwrap();
+        assert!(ids(&t.d).is_empty());
+        let rooms = t.d.rooms(Some(&b.session), "/p", None).unwrap();
+        assert_eq!(rooms[0].unread, 0, "{rooms:?}");
+    }
+
+    /// A session is registered from two independently chosen roots (the MCP server's, the
+    /// SessionStart hook's cwd): a flip to another project and back must cost it nothing.
+    #[test]
+    fn a_session_back_in_its_project_is_still_in_its_rooms() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
+        let (q, _) =
+            t.d.send(msg(&a.session, &[&b.label], "Is the schema final"))
+                .unwrap();
+        reg_in(&t.d, "/q", Vendor::Codex, "b", sock("b"));
+        reg(&t.d, Vendor::Codex, "b", sock("b"));
+        assert!(t.d.inbox(&b.session, Some(&q.room), None, None).is_ok());
+        let (r, _) =
+            t.d.send(in_room(
+                &a.session,
+                &q.room,
+                "And which migration applies it",
+            ))
+            .unwrap();
+        assert_eq!(r.deliveries.len(), 1, "{r:?}");
+    }
+
+    /// X asked as `codex-p` and its window closed. A new window must not become `codex-p`:
+    /// the answer addressed to that label would reach a stranger, and X would return renamed.
+    #[test]
+    fn the_label_of_an_away_member_is_not_given_to_a_newcomer() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let x = reg(&t.d, Vendor::Codex, "thread-x", sock("x"));
+        t.d.send(msg(&x.session, &[&a.label], "Is the schema final"))
+            .unwrap();
+        t.d.handle(Request::Unregister {
+            session: x.session.clone(),
+        });
+        let y = reg(&t.d, Vendor::Codex, "thread-y", sock("y"));
+        assert_ne!(y.label, x.label);
+        assert!(t
+            .d
+            .send(msg(&a.session, &[&x.label], "Yes, frozen since Tuesday"))
+            .is_err());
+        let back = reg(&t.d, Vendor::Codex, "thread-x", sock("x"));
+        assert_eq!((&back.session, &back.label), (&x.session, &x.label));
     }
 
     #[test]
@@ -2374,7 +2539,10 @@ mod tests {
             [s[2].session.clone()],
             "a and b hear none of it"
         );
-        assert!(t.d.inbox(&s[2].session, Some(&ab.room), None).is_err());
+        assert!(t
+            .d
+            .inbox(&s[2].session, Some(&ab.room), None, None)
+            .is_err());
         // Within a group the topic still finds its room, and a member can bring someone in.
         assert_eq!(topic(1, &[], "Version 7 ships").0.room, ab.room);
         assert_eq!(topic(0, &[2], "Can you review version 7").0.room, ab.room);
@@ -2775,7 +2943,7 @@ mod tests {
         assert!(pushed.ends_with("mem_inbox with this room has the full text)"));
         let text = crate::wake::render(&jobs[0].env);
         assert!(text.contains(&format!("({}, codex), NOT from your user", evil.label)));
-        let hist = t.d.inbox(&a.session, Some(&r.room), None).unwrap();
+        let hist = t.d.inbox(&a.session, Some(&r.room), None, None).unwrap();
         assert_eq!(hist[0].body, body);
         // Past the cap the sender gets an error, not a silent cut.
         let big = serde_json::to_vec(&Request::Send(msg(

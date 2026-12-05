@@ -59,13 +59,14 @@ fn merge(existing: &str, bin_dir: &str) -> Option<String> {
     serde_json::to_string_pretty(&root).ok()
 }
 
-/// Install (or refresh) the Codex hooks in `codex_dir/hooks.json`.
+/// Install (or refresh) the Codex hooks in `codex_dir/hooks.json`. False when the file could not
+/// be merged into, so Marrow's hooks are not in it.
 pub fn install(
     codex_dir: &Path,
     bin_dir: &str,
     label: &str,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // Codex runs user and project hooks together: install at one level only, so a session is
     // never registered (or its mail injected) twice.
     let user = std::env::var_os("CODEX_HOME")
@@ -76,11 +77,11 @@ pub fn install(
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(|h| std::path::PathBuf::from(h).join(".codex"))
         });
-    if let Some(user) = user.filter(|u| u.as_path() != codex_dir) {
+    if let Some(user) = user.filter(|u| !crate::setup::same_dir(u, codex_dir)) {
         let global = std::fs::read_to_string(user.join("hooks.json")).unwrap_or_default();
         if global.contains(MARKER) {
             writeln!(out, "  codex hooks -> provided by your global setup").ok();
-            return Ok(());
+            return Ok(true);
         }
     }
     let path = codex_dir.join("hooks.json");
@@ -91,7 +92,7 @@ pub fn install(
             "  codex hooks -> {label}/hooks.json is not a JSON object; skipped"
         )
         .ok();
-        return Ok(());
+        return Ok(false);
     };
     std::fs::create_dir_all(codex_dir).map_err(|e| e.to_string())?;
     let tmp = codex_dir.join("hooks.json.marrow-tmp");
@@ -102,7 +103,7 @@ pub fn install(
         "  codex hooks -> {label}/hooks.json (session register + message delivery; approve them once with /hooks in Codex)"
     )
     .ok();
-    Ok(())
+    Ok(true)
 }
 
 /// Take Marrow's groups out of a hooks.json text, dropping events left empty. `None` when there

@@ -113,14 +113,9 @@ pub(crate) fn live(root: &Path, name: &str, args: &Value) -> Option<Result<Strin
         return None;
     }
     let vendor = messaging::mcp_vendor();
-    let me = messaging::session(
-        &project,
-        vendor,
-        None,
-        messaging::wake_from_env(vendor, None),
-        false,
-    )
-    .ok()?;
+    let thread = messaging::caller_thread(vendor);
+    let wake = messaging::wake_from_env(vendor, thread.as_deref());
+    let me = messaging::session(&project, vendor, thread, wake, false).ok()?;
     let to: Vec<String> = theirs
         .iter()
         .filter(|s| s.session != me.session)
@@ -368,6 +363,7 @@ fn build(store: &Store, root: &Path, to: Option<&str>, since_secs: i64) -> Resul
                     session: "human".into(),
                     room: Some(r.room.clone()),
                     limit: Some(100),
+                    after: None,
                 }) else {
                     continue;
                 };

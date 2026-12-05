@@ -217,7 +217,7 @@ ack = request("alice", "mem_reply", {"room": room, "body": "thanks!"})
 assert "pushing" not in ack and "acknowledgement" in ack, ack
 
 history = request("carol", "mem_inbox", {"room": room})
-bodies = [l.split(": ", 1)[1] for l in history.splitlines()[1:]]
+bodies = [l[2:] for l in history.splitlines() if l.startswith("> ")]
 assert bodies == ["first question", "second question", "joining the review",
                   "reply to the whole room", "thanks!"], bodies
 
@@ -343,6 +343,23 @@ coord_session="$(printf '%s\n%s\n' \
   | "$marrow_mcp" --root "$proj3")"
 check "MCP exposes the coordination tools" "$coord_session" '"id"'
 
+echo "==> Hook scripts: claim, renew, release"
+if command -v jq >/dev/null 2>&1; then
+  # The plugin's copies, with this build first on PATH so no installed marrow is picked up.
+  hook() { PATH="$bin:$PATH" CLAUDE_PROJECT_DIR="$proj3" "$repo_root/plugins/marrow/hooks/marrow-$1.sh"; }
+  edit="{\"session_id\":\"hk\",\"tool_input\":{\"file_path\":\"$proj3/src/hooked.rs\"}}"
+  printf '%s' "$edit" | hook guard
+  check "the guard claims the repo-relative path" "$(c claims)" "[autoclaim] src/hooked.rs"
+  printf '%s' "$edit" | hook progress
+  check "an edit renews the claim the guard made" "$(c activity)" "renew: [autoclaim] src/hooked.rs"
+  # A stop inside the continuation the distill hook caused may follow new edits.
+  printf '{"session_id":"hk","stop_hook_active":true}' | hook release
+  absent "a stop during the distill continuation still releases" "$(c claims)" "[autoclaim]"
+  printf '%s' "$edit" | hook guard
+  printf '{"session_id":"hk","hook_event_name":"SessionEnd","reason":"other"}' | hook release
+  absent "ending the session releases its claims" "$(c claims)" "[autoclaim]"
+fi
+
 echo "==> Hive-mind: cross-session awareness (watch)"
 proj_w="$work/projectw"
 mkdir -p "$proj_w"
@@ -387,6 +404,14 @@ check "setup installs the auto-distill hook" "$(ls "$proj5/.claude/hooks/")" "ma
 check "setup installs the claim-release hook" "$(ls "$proj5/.claude/hooks/")" "marrow-release.sh"
 check "settings wires the Stop hook" "$(cat "$proj5/.claude/settings.json")" "marrow-distill.sh"
 check "setup stamps the version" "$(cat "$proj5/.claude/.marrow-version")" "."
+# The drift nudge reads the stamp beside the running hook, not a project stamp left by unused hooks.
+glob="$work/global/.claude"
+mkdir -p "$glob/hooks" && cp "$proj5/.claude/hooks/marrow-bootstrap.sh" "$glob/hooks/"
+cp "$proj5/.claude/.marrow-version" "$glob/.marrow-version"
+cp "$proj5/.claude/.marrow-version" "$work/stamp.keep" && echo 0.0.1 > "$proj5/.claude/.marrow-version"
+absent "global hook ignores a stale project stamp" "$(CLAUDE_PROJECT_DIR="$proj5" "$glob/hooks/marrow-bootstrap.sh" </dev/null 2>&1)" "wired on"
+check "project hook nudges on its own stale stamp" "$(CLAUDE_PROJECT_DIR="$proj5" "$proj5/.claude/hooks/marrow-bootstrap.sh" </dev/null 2>&1)" "wired on v0.0.1"
+mv "$work/stamp.keep" "$proj5/.claude/.marrow-version"
 check "guidance block tells the agent to recall + save" "$(cat "$proj5/CLAUDE.md")" "Save as you go"
 merged="$(cat "$proj5/.claude/settings.json")"
 check "setup merged hooks into existing settings.json" "$merged" "marrow-bootstrap.sh"
@@ -402,6 +427,61 @@ check "uninstall removes the Codex hooks" "$unsetup_out" "codex hooks -> removed
 check "uninstall removes the Claude hooks" "[$(ls "$proj5/.claude/hooks" 2>/dev/null)]" "[]"
 check "uninstall keeps the user's own settings" "$(cat "$proj5/.claude/settings.json")" '"model"'
 check "nothing was written to the sandbox's user-level agent config" "[$(ls -A "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" 2>/dev/null)]" "[]"
+
+echo "==> Setup scopes: a project install and a global one side by side"
+s5() { "$marrow" --root "$proj5" "$@" > /dev/null 2>&1 || true; }
+s5 setup
+check "project setup wires this project's Codex hooks" "$(cat "$proj5/.codex/hooks.json")" "--vendor codex --stdin"
+s5 setup --global
+check "global setup wires the user-level Codex hooks" "$(cat "$CODEX_HOME/hooks.json")" "--vendor codex --stdin"
+absent "global setup takes this project's Codex hooks out" "$(cat "$proj5/.codex/hooks.json" 2>/dev/null)" "--vendor codex --stdin"
+s5 uninstall --global
+absent "global uninstall clears the user-level AGENTS.md" "$(cat "$CODEX_HOME/AGENTS.md" 2>/dev/null)" "marrow:begin"
+check "global uninstall leaves the project's AGENTS.md alone" "$(cat "$proj5/AGENTS.md")" "marrow:begin"
+s5 setup --global
+: > "$stub_log"
+s5 uninstall
+check "project uninstall drops its own MCP registration" "$(cat "$stub_log")" "claude mcp remove marrow -s project"
+absent "project uninstall keeps the global MCP server" "$(cat "$stub_log")" "claude mcp remove marrow -s user"
+s5 uninstall --global
+# Home is a project root too: setup run from there must keep the global hooks it finds or installs.
+(cd "$HOME" && "$marrow" setup --global > /dev/null 2>&1 || true)
+check "global setup run from home keeps the Codex hooks" "$(cat "$CODEX_HOME/hooks.json" 2>/dev/null)" "--vendor codex --stdin"
+check "global setup run from home keeps the Claude hooks" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "marrow-bootstrap.sh"
+(cd "$HOME" && "$marrow" setup > /dev/null 2>&1 || true)
+check "project setup run from home keeps the global hooks" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "$CLAUDE_CONFIG_DIR/hooks/marrow-bootstrap.sh"
+absent "project setup run from home does not repeat the global Codex guide" "$(cat "$HOME/AGENTS.md" 2>/dev/null)" "marrow:begin"
+(cd "$HOME" && "$marrow" uninstall --global > /dev/null 2>&1 || true)
+# A first setup in home, before ~/.claude exists, reached by a path spelled through a symlink.
+rm -rf "$CLAUDE_CONFIG_DIR"
+(cd "$HOME" && "$marrow" setup > /dev/null 2>&1 || true)
+check "a first setup in home writes absolute hook paths" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "$CLAUDE_CONFIG_DIR/hooks/marrow-bootstrap.sh"
+(cd "$HOME" && "$marrow" uninstall > /dev/null 2>&1 || true)
+# The plugin enabled in one project only does not cover the others: global hooks still go in.
+printf '{"enabledPlugins":{"marrow@marrow":true}}' > "$proj5/.claude/settings.json"
+twice="$("$marrow" --root "$proj5" setup --global 2>&1 || true)"
+check "global setup from a plugin project still wires the user-level hooks" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "marrow-bootstrap.sh"
+check "global setup from a plugin project says that project may load Marrow twice" "$twice" "may load twice"
+# Nor does it stand in for the user-scope MCP server the other projects use.
+: > "$stub_log"
+plugin_setup="$("$marrow" --root "$proj5" setup 2>&1 || true)"
+absent "project setup with a project-only plugin keeps the user-scope MCP server" "$(cat "$stub_log")" "claude mcp remove marrow -s user"
+check "project setup with a project-only plugin drops this project's own registration" "$(cat "$stub_log")" "claude mcp remove marrow -s project"
+check "project setup with a project-only plugin warns of a double load" "$plugin_setup" "load twice"
+s5 uninstall
+s5 uninstall --global
+rm -f "$proj5/.claude/settings.json"
+# Global files setup cannot merge into: the project's hooks are then the only ones, so they stay.
+s5 setup
+mkdir -p "$CODEX_HOME" "$CLAUDE_CONFIG_DIR"
+printf '[1]' > "$CODEX_HOME/hooks.json"
+printf 'not json' > "$CLAUDE_CONFIG_DIR/settings.json"
+s5 setup --global
+check "a skipped global Codex install keeps the project's hooks" "$(cat "$proj5/.codex/hooks.json" 2>/dev/null)" "--vendor codex --stdin"
+check "a skipped global Claude install keeps the project's hooks" "$(cat "$proj5/.claude/settings.json" 2>/dev/null)" "marrow-bootstrap.sh"
+rm -f "$CODEX_HOME/hooks.json" "$CLAUDE_CONFIG_DIR/settings.json"
+s5 uninstall --global
+s5 uninstall
 
 echo "==> Bare invocation: getting-started banner"
 check "marrow with no args points to setup" "$("$marrow")" "marrow setup"

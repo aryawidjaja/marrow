@@ -206,6 +206,7 @@ fn spawned_daemon_end_to_end() {
         session: sess.into(),
         room: None,
         limit: Some(200),
+        after: None,
     }) {
         Response::Messages(m) => m,
         r => panic!("{r:?}"),

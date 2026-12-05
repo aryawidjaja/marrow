@@ -173,7 +173,10 @@ fn two_sessions_talk_through_mcp() {
 
     // Room history and the room list.
     let hist = call(root, "mem_inbox", json!({"room": room}));
-    assert!(hist.contains("claude-marrow (ack): Thanks!"), "{hist}");
+    assert!(hist.contains("claude-marrow (ack):\n> Thanks!"), "{hist}");
+    // The read cursor is one per session, not per room: a room read says it acked nothing.
+    let hist = call(root, "mem_inbox", json!({"room": room, "ack": true}));
+    assert!(hist.contains("nothing acked"), "{hist}");
     let rooms = call(root, "mem_rooms", json!({}));
     assert!(rooms.contains(&format!("{room} [parser]")), "{rooms}");
 
@@ -239,6 +242,35 @@ fn two_sessions_talk_through_mcp() {
         json!({"to": ["codex"], "topic": "fallback", "body": "still here"}),
     );
     assert!(r.contains("\"posted\":true"), "{r}");
+
+    // A daemon that is there but breaks off mid-call is an error, not "no daemon": the ledger
+    // must not hand out a receipt for a message no session reads, or show an empty inbox.
+    let sock = home.path().join("run/marrowd.sock");
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&conn).read_line(&mut line);
+            if line.contains("ping") {
+                let pong = marrow_daemon::protocol::Response::Pong {
+                    version: "test".into(),
+                    protocol: marrow_daemon::protocol::PROTOCOL_VERSION,
+                };
+                let _ = writeln!(conn, "{}", serde_json::to_string(&pong).unwrap());
+            }
+        }
+    });
+    marrow_daemon::client::ensure_running().expect("the stand-in answers pings");
+    for (tool, args) in [
+        ("mem_ask", json!({"to": ["codex"], "body": "lost?"})),
+        ("mem_inbox", json!({})),
+    ] {
+        let e = tools::call(root, tool, &args).expect_err(tool);
+        assert!(e.contains("marrowd"), "{e}");
+    }
 
     for mut c in [pa, pb, pc] {
         let _ = c.kill();
