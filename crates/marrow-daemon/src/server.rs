@@ -613,7 +613,10 @@ impl Daemon {
                 rows.collect::<rusqlite::Result<_>>().map_err(db_err)?
             };
             for m in members {
-                let s = registry::get(&tx, &m).map_err(db_err)?;
+                // A member now registered in another project can no longer read this room.
+                let s = registry::get(&tx, &m)
+                    .map_err(db_err)?
+                    .filter(|s| s.project == r.project);
                 if let Some(s) = registry::live(&tx, s, t).map_err(db_err)? {
                     recips.push(s);
                 }
@@ -2326,6 +2329,35 @@ mod tests {
             std::slice::from_ref(&a.session),
             "its follow-up wakes"
         );
+    }
+
+    /// A member that re-registered under another project cannot read or answer its old room:
+    /// what is said to the whole room must not wake it.
+    #[test]
+    fn a_member_that_moved_projects_is_not_woken_for_its_old_room() {
+        let t = daemon(Limits::default());
+        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
+        let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
+        let (q, _) =
+            t.d.send(msg(&a.session, &[&b.label], "Is the schema final"))
+                .unwrap();
+        let moved = t.d.handle(Request::Register {
+            vendor: Vendor::Codex,
+            project: "/q".into(),
+            label: None,
+            agent_pid: None,
+            external_id: Some("b".into()),
+            wake: sock("b"),
+        });
+        assert!(matches!(moved, Response::Session(s) if s.session == b.session));
+        let (r, jobs) =
+            t.d.send(in_room(
+                &a.session,
+                &q.room,
+                "And which migration applies it",
+            ))
+            .unwrap();
+        assert!(jobs.is_empty() && r.deliveries.is_empty(), "{r:?}");
     }
 
     /// X asked as `codex-p` and its window closed. A new window must not become `codex-p`:
