@@ -453,7 +453,12 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
         hooks_elsewhere,
         out,
     )?;
-    if global && !same_dir(&base, &project_dir) && drop_marrow_hooks(&project_dir) {
+    // Only once the hooks do run from elsewhere: an unparseable global settings.json got a sidecar.
+    if global
+        && (plugin || has_marrow_hooks(&base))
+        && !same_dir(&base, &project_dir)
+        && drop_marrow_hooks(&project_dir)
+    {
         writeln!(
             out,
             "  settings    -> removed this project's own Marrow hooks from .claude/settings.json (the global ones cover it)"
@@ -489,9 +494,10 @@ pub fn run(root: &Path, global: bool, out: &mut impl Write) -> Result<(), String
             (root.join(".codex"), ".codex".to_string())
         };
         register_codex_mcp(&bin_dir, &codex_dir, &codex_label, out)?;
-        crate::codex_hooks::install(&codex_dir, &bin_dir, &codex_label, out)?;
+        let wired = crate::codex_hooks::install(&codex_dir, &bin_dir, &codex_label, out)?;
         let project_codex = root.join(".codex");
         if global
+            && wired
             && !same_dir(&codex_dir, &project_codex)
             && crate::codex_hooks::uninstall(&project_codex)?
         {

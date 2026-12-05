@@ -451,6 +451,17 @@ check "global setup run from home keeps the Claude hooks" "$(cat "$CLAUDE_CONFIG
 (cd "$HOME" && "$marrow" setup > /dev/null 2>&1 || true)
 check "project setup run from home keeps the global hooks" "$(cat "$CLAUDE_CONFIG_DIR/settings.json" 2>/dev/null)" "$CLAUDE_CONFIG_DIR/hooks/marrow-bootstrap.sh"
 (cd "$HOME" && "$marrow" uninstall --global > /dev/null 2>&1 || true)
+# Global files setup cannot merge into: the project's hooks are then the only ones, so they stay.
+s5 setup
+mkdir -p "$CODEX_HOME" "$CLAUDE_CONFIG_DIR"
+printf '[1]' > "$CODEX_HOME/hooks.json"
+printf 'not json' > "$CLAUDE_CONFIG_DIR/settings.json"
+s5 setup --global
+check "a skipped global Codex install keeps the project's hooks" "$(cat "$proj5/.codex/hooks.json" 2>/dev/null)" "--vendor codex --stdin"
+check "a skipped global Claude install keeps the project's hooks" "$(cat "$proj5/.claude/settings.json" 2>/dev/null)" "marrow-bootstrap.sh"
+rm -f "$CODEX_HOME/hooks.json" "$CLAUDE_CONFIG_DIR/settings.json"
+s5 uninstall --global
+s5 uninstall
 
 echo "==> Bare invocation: getting-started banner"
 check "marrow with no args points to setup" "$("$marrow")" "marrow setup"
