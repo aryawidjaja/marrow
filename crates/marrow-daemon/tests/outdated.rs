@@ -57,6 +57,9 @@ fn an_older_daemon_is_stopped_only_for_a_newer_one() {
         std::fs::write(&stub, script).unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::env::set_var("MARROWD_BIN", &stub);
+        // Run it once: macOS assesses a new executable on its first run, which is not what the
+        // timing below measures.
+        Command::new(&stub).output().unwrap();
     };
     for same in [false, true] {
         if same {

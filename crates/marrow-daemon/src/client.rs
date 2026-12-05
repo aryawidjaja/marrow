@@ -129,7 +129,7 @@ pub fn request_at(_socket: &Path, _req: &Request) -> Result<Response, String> {
 /// `marrowd` if not. An older daemon left running by an upgrade is stopped first: it would ignore
 /// request fields it does not know. A newer one is accepted as it is, and so is an older one
 /// when the `marrowd` that would replace it is no newer.
-/// Bounded: returns within ~4 s whatever happens.
+/// Bounded: returns within ~6 s whatever happens (~4 s unless an older daemon is found).
 #[cfg(unix)]
 pub fn ensure_running() -> Result<(), String> {
     use crate::protocol::PROTOCOL_VERSION;
@@ -225,7 +225,9 @@ fn spawn_protocol() -> Option<u32> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    // Generous: macOS assesses an executable the first time it runs, and right after an upgrade
+    // this binary is new. Too short a wait reads as "no newer marrowd" and keeps the old daemon.
+    let deadline = std::time::Instant::now() + TIMEOUT;
     while matches!(child.try_wait(), Ok(None)) {
         // Only if the running daemon exited meanwhile and an old binary took its place.
         if std::time::Instant::now() > deadline {
