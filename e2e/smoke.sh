@@ -217,7 +217,7 @@ ack = request("alice", "mem_reply", {"room": room, "body": "thanks!"})
 assert "pushing" not in ack and "acknowledgement" in ack, ack
 
 history = request("carol", "mem_inbox", {"room": room})
-bodies = [l.split(": ", 1)[1] for l in history.splitlines()[1:]]
+bodies = [l[2:] for l in history.splitlines() if l.startswith("> ")]
 assert bodies == ["first question", "second question", "joining the review",
                   "reply to the whole room", "thanks!"], bodies
 
