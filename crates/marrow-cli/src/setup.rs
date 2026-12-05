@@ -110,11 +110,14 @@ fn hook_settings(hook_dir: &str) -> String {
                 .flatten()
             {
                 if let Some(cmd) = hook.get("command").and_then(|c| c.as_str()) {
-                    let path = cmd.replace("$CLAUDE_PROJECT_DIR/.claude/hooks", &dir);
+                    let path = cmd
+                        .trim_matches('"')
+                        .replace("$CLAUDE_PROJECT_DIR/.claude/hooks", &dir);
+                    // Quoted: the shell would split a path with a space in it.
                     let value = if cfg!(windows) {
                         format!("bash \"{path}\"")
                     } else {
-                        path
+                        format!("\"{path}\"")
                     };
                     hook["command"] = serde_json::Value::String(value);
                 }
@@ -1853,7 +1856,44 @@ mod tests {
                 "windows must invoke the hook through bash"
             );
         } else {
-            assert_eq!(command, bootstrap);
+            assert_eq!(command, format!("\"{bootstrap}\""));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_commands_survive_spaces_in_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("my project");
+        let base = root.join(".claude");
+        let global_dir = base.join("hooks").to_string_lossy().into_owned();
+        for hook_dir in ["$CLAUDE_PROJECT_DIR/.claude/hooks", global_dir.as_str()] {
+            let mut out = Vec::new();
+            install(
+                &base,
+                &root.join("CLAUDE.md"),
+                None,
+                "",
+                ".claude",
+                hook_dir,
+                None,
+                &mut out,
+            )
+            .unwrap();
+            let doc = read_settings(&base).unwrap();
+            // The distill hook is the one that exits before it needs marrow or stdin.
+            let command = doc["hooks"]["Stop"][0]["hooks"][1]["command"]
+                .as_str()
+                .unwrap();
+            assert!(command.contains("marrow-distill.sh"), "{command}");
+            let ran = Command::new("sh")
+                .args(["-c", command])
+                .env("CLAUDE_PROJECT_DIR", &root)
+                .env("MARROW_AUTODISTILL", "0")
+                .stdin(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(ran.success(), "the shell could not run: {command}");
         }
     }
 
