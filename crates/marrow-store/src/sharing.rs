@@ -86,7 +86,9 @@ impl SharedRemote {
     }
 }
 
-fn secure_gateway(url: &str) -> bool {
+/// TLS off this machine: HTTPS, or plain HTTP only on loopback. A bearer token is never sent anywhere
+/// else.
+pub fn secure_gateway(url: &str) -> bool {
     url.starts_with("https://")
         || ["http://127.0.0.1", "http://localhost", "http://[::1]"]
             .iter()

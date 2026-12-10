@@ -19,6 +19,7 @@ use crate::protocol::*;
 use crate::registry;
 use crate::server::{now, Daemon};
 use marrow_store::identity::{verify_bytes, Identity};
+use marrow_store::sharing::secure_gateway;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -64,14 +65,6 @@ pub fn remote_for(project: &str) -> Option<Remote> {
     let text = std::fs::read_to_string(Path::new(project).join(".marrow/remote.toml")).ok()?;
     let r: Remote = toml::from_str(&text).ok()?;
     secure_gateway(&r.url).then_some(r)
-}
-
-/// Same rule as `marrow_store::sharing`: TLS off this machine.
-fn secure_gateway(url: &str) -> bool {
-    url.starts_with("https://")
-        || ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-            .iter()
-            .any(|local| url == *local || url.starts_with(&format!("{local}:")))
 }
 
 /// The relay envelope. Signed fields first; the gateway adds `from_principal`, `id`, `ts`.

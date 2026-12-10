@@ -32,6 +32,12 @@ pub fn forward_to(
     args: &Value,
 ) -> Result<String, String> {
     let base = url.trim_end_matches('/');
+    // checked here, where every remote call passes, so no path can send a token in cleartext
+    if !marrow_store::sharing::secure_gateway(base) {
+        return Err(format!(
+            "refusing to contact {base}: the gateway must use https (plain http only on localhost)"
+        ));
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(15))
@@ -61,5 +67,24 @@ pub fn forward_to(
             .and_then(Value::as_str)
             .unwrap_or("backbone error")
             .to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_plain_http_before_sending_anything() {
+        // a routable address: if the guard failed, this would try to connect instead
+        let err = forward_to(
+            "http://203.0.113.1",
+            Some("secret"),
+            "s",
+            "mem_status",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("refusing to contact"), "{err}");
     }
 }
