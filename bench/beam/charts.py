@@ -63,7 +63,7 @@ def measured_sub(r):
         return "measured here, its answers re-judged"
     tokens = re.search(r"\((\d+) tokens\)", r["storing"])
     if tokens:
-        return f"{tokens.group(1)} model tokens to store"
+        return f"{tokens.group(1)} LLM tokens to store"
     cost = re.search(r"\$[\d.]+", r["storing"]).group(0)
     model = r["storing"].split(" extraction")[0].strip()
     return f"~{cost}/conversation with {model}"
@@ -240,7 +240,7 @@ def readme_block():
         " judge. For past.dev we re-judged the answers it committed to that repository with the same judge.",
         "",
         f"Marrow with extraction on scored {pct(cheap['score'])}% against past.dev's {pct(past['score'])}%, {behind(cheap)}."
-        f" With extraction off, the default, which makes no model calls to store, it scored {pct(nollm['score'])}%, {behind(nollm)}.",
+        f" With extraction off, the default, which makes no LLM calls to store, it scored {pct(nollm['score'])}%, {behind(nollm)}.",
         "",
         *picture("bench-beam", figure1_alt()),
         "",
