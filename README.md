@@ -256,6 +256,12 @@ marrow audit                           # verify the ledger's hash chain
 
 </details>
 
+## Support Marrow
+
+Marrow is free and stays free. If it saves you time, you can
+[sponsor it on GitHub](https://github.com/sponsors/aryawidjaja). Sponsorship pays for fixes, new
+agent integrations and honest benchmarks.
+
 ## License
 
 The engine in `crates/` is AGPL-3.0-only, and the Python backend in `python/marrow-anthropic` is
