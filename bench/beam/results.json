@@ -33,7 +33,7 @@
       "own": true,
       "score": 0.895,
       "memory_bound": 0.820,
-      "storing": "No model calls (0 tokens)",
+      "storing": "No LLM calls, on-device embeddings (0 tokens)",
       "runs": "Your machine",
       "config": "marrow import --chunk-tokens 120; marrow search --json --weight 0.5",
       "note": "SQLite full-text search plus on-device embeddings."

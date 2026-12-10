@@ -17,10 +17,12 @@ Local Marrow stores trust the user account that owns the project files. The dash
 loopback and rejects browser writes from foreign origins, but other processes running as the same
 user can read or modify local files.
 
-The optional backbone is a self-hosted beta. It uses one bearer token and separates spaces by a
-validated directory slug. Run it behind HTTPS, use a unique high-entropy token, restrict network
-access where possible, and back up the mounted data volume. It does not yet provide per-user roles,
-tenant billing boundaries, quotas, or managed recovery.
+The optional backbone is a self-hosted beta. An admin bearer token (`MARROW_TOKEN`) reaches every
+space; `marrow-server token add` issues per-user tokens, stored hashed, scoped to named spaces and
+revocable. Spaces are separated by a validated directory slug. Run it behind HTTPS, use unique
+high-entropy tokens, give teammates per-user tokens rather than the admin token, restrict network
+access where possible, and back up the mounted data volume. It does not yet provide roles within a
+space, tenant billing boundaries, quotas, or managed recovery.
 
 Release archives include SHA-256 checksums and GitHub artifact attestations. The install script
 rejects unverified releases unless the user explicitly opts into legacy behavior.

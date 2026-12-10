@@ -27,7 +27,7 @@ Each conversation goes into its own store with `marrow import`, and each questio
 `marrow search`. The protocol's budget and recall time map to `--max-tokens 8000 --limit 100
 --as-of <question time>` on every search.
 
-No-LLM mode, which makes no model calls to store:
+No-LLM mode, which makes no LLM calls to store (embeddings run on your machine):
 
 ```sh
 marrow --root <store> import --jsonl <conversation>.jsonl --chunk-tokens 120

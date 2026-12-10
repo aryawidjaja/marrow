@@ -11,6 +11,12 @@
 </p>
 
 <p align="center">
+  Near-frontier memory accuracy. Zero external memory API fees. Entirely on your machine.<br>
+  <sub>89.5% on <a href="#benchmark">BEAM-100K</a> fully local with the semantic build, 90.6% with optional
+  extraction. Free and open source; no account, no telemetry.</sub>
+</p>
+
+<p align="center">
   <a href="https://github.com/aryawidjaja/marrow/releases/latest"><img src="https://img.shields.io/github/v/release/aryawidjaja/marrow?label=release&color=d6304a" alt="Latest release"></a>
   <a href="https://github.com/aryawidjaja/marrow/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/aryawidjaja/marrow/ci.yml?branch=main&label=ci" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-555" alt="License: AGPL-3.0"></a>
@@ -45,6 +51,11 @@ project's `CLAUDE.md`. From the next session on, the agent opens with a briefing
 sessions learned and saves new decisions as it works. The hooks need `jq`. `marrow uninstall`
 removes the wiring and keeps your memories. Cursor and other MCP clients need a short manual step,
 shown under [Integrations](#integrations).
+
+The script installs the keyword-search build on macOS and Linux. The benchmark numbers come from the
+semantic build, which adds on-device embeddings: `brew install aryawidjaja/marrow/marrow-semantic` on
+macOS or Linux, or any Windows install. The embedding model (about 480 MB) downloads once, on first
+use. `marrow status` shows which build you are running.
 
 ## What it does
 
@@ -81,8 +92,10 @@ verifies, and `marrow-serve` opens a local dashboard where you can browse, edit 
 
 ## Two ways to store
 
-By default, storing calls no model. Text is indexed on your machine with SQLite FTS5 and, in builds
+By default, storing calls no LLM. Text is indexed on your machine with SQLite FTS5 and, in builds
 that include them, on-device embeddings, so writes cost no tokens and nothing leaves the machine.
+The semantic build downloads its embedding model once, on first use. Marrow sends no telemetry;
+[Privacy and data](https://www.marrow.works/docs/privacy) lists every network path.
 
 `marrow enrich on` turns on an optional extraction pass at import time. A small model you choose
 (any OpenAI-compatible endpoint; the default is Claude Haiku 5.5 through OpenRouter) pulls cited,
@@ -98,7 +111,7 @@ shows what each mode scores.
 
 We ran past.dev's [open harness](https://github.com/pastdotdev/benchmarks) unchanged, with gpt-5.6-luna as both the answer model and the judge. For past.dev we re-judged the answers it committed to that repository with the same judge.
 
-Marrow with extraction on scored 90.6% against past.dev's 91.4%, 0.8 points behind (95% CI −1.6 to 0.0). With extraction off, the default, which makes no model calls to store, it scored 89.5%, 1.9 points behind (95% CI −3.0 to −0.7).
+Marrow with extraction on scored 90.6% against past.dev's 91.4%, 0.8 points behind (95% CI −1.6 to 0.0). With extraction off, the default, which makes no LLM calls to store, it scored 89.5%, 1.9 points behind (95% CI −3.0 to −0.7).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-beam-dark.svg">
@@ -127,7 +140,7 @@ Measured on one harness (2026-12-03):
 |---|--:|--:|---|---|---|
 | past.dev | 91.4 | 85.1 | LLM extraction at ingest | Hosted | Its committed answers, re-judged with the same judge as every other row. Published as 92.1% on 29 Sep 2026. |
 | Marrow, extraction on | 90.6 | 83.8 | Claude Haiku 5.5 extraction, about $0.05 per conversation | Your machine | Same engine plus an opt-in extraction pass that stores typed, cited facts. |
-| Marrow, extraction off | 89.5 | 82.0 | No model calls (0 tokens) | Your machine | SQLite full-text search plus on-device embeddings. |
+| Marrow, extraction off | 89.5 | 82.0 | No LLM calls, on-device embeddings (0 tokens) | Your machine | SQLite full-text search plus on-device embeddings. |
 | No memory (n=160) | 51.1 | 6.8 | None | n/a | The same answer prompt with nothing retrieved. Measured on 160 of the 400 questions (conversations 1-8). |
 
 Paired difference from past.dev, conversation-clustered bootstrap:

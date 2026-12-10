@@ -21,9 +21,9 @@
 <path d="M300 149H739.9A4 4 0 0 1 743.9 153V159A4 4 0 0 1 739.9 163H300Z" fill="#e5485f"/>
 <text x="751.9" y="160.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" font-weight="600" fill="#f0f6fc">90.6</text>
 </g>
-<g><title>Marrow, extraction off: 89.5% (0 model tokens to store)</title>
+<g><title>Marrow, extraction off: 89.5% (0 LLM tokens to store)</title>
 <text x="0" y="194" font-size="14" font-weight="600" fill="#f0f6fc">Marrow, extraction off</text>
-<text x="0" y="209" font-size="11.5" fill="#9198a1">0 model tokens to store</text>
+<text x="0" y="209" font-size="11.5" fill="#9198a1">0 LLM tokens to store</text>
 <path d="M300 189H734.5A4 4 0 0 1 738.5 193V199A4 4 0 0 1 734.5 203H300Z" fill="#e5485f"/>
 <text x="746.5" y="200.5" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,monospace" font-size="13" font-weight="600" fill="#f0f6fc">89.5</text>
 </g>
