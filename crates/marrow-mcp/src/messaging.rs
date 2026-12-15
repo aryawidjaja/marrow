@@ -893,17 +893,19 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
 /// How long after asking a session keeps its turn open for the answer (the Codex Stop hook).
 const ASK_WINDOW_SECS: i64 = 30 * 60;
 
-/// Whether this session should hold its turn open for an answer: nothing can push into it (no
-/// app-server socket, e.g. Codex in VS Code), and its own question is the last word in a live
-/// room. Used by the Codex Stop hook so a waiting agent does not go idle before the reply lands.
+/// Whether this session should hold its turn open for an answer: the daemon has no push path
+/// into it (e.g. Codex in VS Code), and its own question is the last word in a live room. Used by the Codex Stop hook so a waiting agent does not go idle before the reply lands.
 pub fn awaits_reply(project: &str, vendor: Vendor, external_id: Option<String>) -> bool {
     let wake = wake_from_env(vendor, external_id.as_deref());
-    if wake != WakeAddress::HookOnly {
-        return false;
-    }
     let Ok(Some(me)) = whoami(vendor, external_id, &wake, agent_pid()) else {
         return false;
     };
+    // The daemon's address, not the env's: a control socket can exist (a terminal Codex started
+    // the shared app-server) while this thread lives in another process (the VS Code extension,
+    // `codex exec`). The daemon registers such a thread as HookOnly.
+    if me.wake != WakeAddress::HookOnly {
+        return false;
+    }
     let Ok(Response::Rooms(rooms)) = rpc(Request::Rooms {
         session: Some(me.session.clone()),
         project: project.into(),
