@@ -1,7 +1,10 @@
 //! Codex hooks (`<codex dir>/hooks.json`): SessionStart registers the session with marrowd so other
-//! agents can wake it through the Codex app-server (its `session_id` is the thread id), and
-//! UserPromptSubmit injects messages that could not be pushed. Both call the `marrow` binary
-//! directly: one process per hook, no shell script, no jq.
+//! agents can wake it through the Codex app-server (its `session_id` is the thread id), and the
+//! rest deliver messages that could not be pushed: UserPromptSubmit when the user types,
+//! PostToolUse between tool calls mid-turn, and Stop at the end of a turn, as the next prompt.
+//! Stop also holds the turn open while the agent waits for an answer and nothing can push into it
+//! (the VS Code extension runs a private app-server with no control socket). Each calls the
+//! `marrow` binary directly: one process per hook, no shell script, no jq.
 
 use std::io::Write;
 use std::path::Path;
@@ -43,9 +46,12 @@ fn merge(existing: &str, bin_dir: &str) -> Option<String> {
         .entry("hooks")
         .or_insert_with(|| json!({}))
         .as_object_mut()?;
-    for (event, sub) in [
-        ("SessionStart", "session register"),
-        ("UserPromptSubmit", "watch"),
+    // Stop's timeout outlasts `watch --event stop`'s default 540 s wait, so Codex never kills it.
+    for (event, sub, timeout) in [
+        ("SessionStart", "session register", 5),
+        ("UserPromptSubmit", "watch", 5),
+        ("PostToolUse", "watch --event post-tool", 5),
+        ("Stop", "watch --event stop", 600),
     ] {
         let groups = hooks
             .entry(event)
@@ -53,7 +59,7 @@ fn merge(existing: &str, bin_dir: &str) -> Option<String> {
             .as_array_mut()?;
         groups.retain(|g| !is_ours(g));
         groups.push(
-            json!({"hooks": [{"type": "command", "command": command(bin_dir, sub), "timeout": 5}]}),
+            json!({"hooks": [{"type": "command", "command": command(bin_dir, sub), "timeout": timeout}]}),
         );
     }
     serde_json::to_string_pretty(&root).ok()
@@ -100,7 +106,7 @@ pub fn install(
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
     writeln!(
         out,
-        "  codex hooks -> {label}/hooks.json (session register + message delivery; approve them once with /hooks in Codex)"
+        "  codex hooks -> {label}/hooks.json (session register + message delivery while working and at turn end; approve them once with /hooks in Codex)"
     )
     .ok();
     Ok(true)
@@ -190,6 +196,15 @@ mod tests {
                 && cmd.ends_with("session register --vendor codex --stdin")
         );
         assert!(merge("[1]", "").is_none());
-        assert!(merge("", "").unwrap().contains("UserPromptSubmit"));
+        let fresh: Value = serde_json::from_str(&merge("", "").unwrap()).unwrap();
+        for (event, sub) in [
+            ("UserPromptSubmit", "watch --vendor"),
+            ("PostToolUse", "watch --event post-tool --vendor"),
+            ("Stop", "watch --event stop --vendor"),
+        ] {
+            let h = &fresh["hooks"][event][0]["hooks"][0];
+            assert!(h["command"].as_str().unwrap().contains(sub), "{event}");
+        }
+        assert_eq!(fresh["hooks"]["Stop"][0]["hooks"][0]["timeout"], 600);
     }
 }

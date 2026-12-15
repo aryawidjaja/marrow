@@ -191,8 +191,10 @@ Self-reported. Each vendor's own published BEAM-100K number, with its own answer
   and `marrow doctor` rebuilds the index from those files.
 - In Claude Code, hooks brief the session when it starts and claim a file before an edit, so two
   sessions do not edit it at once. If Marrow or `jq` is missing, the hooks let the edit through. In
-  Codex, two hooks register the session and deliver messages; its `AGENTS.md` block tells it to call
-  `mem_bootstrap` for the briefing.
+  Codex, hooks register the session and deliver messages when you type, between tool calls and at
+  the end of a turn. Where Codex has no app-server socket to wake it (the VS Code extension), the
+  end-of-turn hook keeps the turn open for up to nine minutes while Codex waits for an answer to
+  its own question. Its `AGENTS.md` block tells it to call `mem_bootstrap` for the briefing.
 - `marrowd` starts on demand, keeps the message store and the list of live sessions, and exits
   when idle. It runs on macOS and Linux. On Windows, messages arrive at the next turn.
 - A project stays local until you run `marrow share`, which routes its memory tools to a

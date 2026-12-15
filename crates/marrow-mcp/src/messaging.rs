@@ -890,6 +890,52 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
     Some(notice(&me.label, &fresh.iter().collect::<Vec<_>>()))
 }
 
+/// How long after asking a session keeps its turn open for the answer (the Codex Stop hook).
+const ASK_WINDOW_SECS: i64 = 30 * 60;
+
+/// Whether this session should hold its turn open for an answer: the daemon has no push path
+/// into it (e.g. Codex in VS Code), and its own question is the last word in a live room. Used by the Codex Stop hook so a waiting agent does not go idle before the reply lands.
+pub fn awaits_reply(project: &str, vendor: Vendor, external_id: Option<String>) -> bool {
+    let wake = wake_from_env(vendor, external_id.as_deref());
+    let Ok(Some(me)) = whoami(vendor, external_id, &wake, agent_pid()) else {
+        return false;
+    };
+    // The daemon's address, not the env's: a control socket can exist (a terminal Codex started
+    // the shared app-server) while this thread lives in another process (the VS Code extension,
+    // `codex exec`). The daemon registers such a thread as HookOnly.
+    if me.wake != WakeAddress::HookOnly {
+        return false;
+    }
+    let Ok(Response::Rooms(rooms)) = rpc(Request::Rooms {
+        session: Some(me.session.clone()),
+        project: project.into(),
+        limit: Some(10),
+    }) else {
+        return false;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    rooms.iter().any(|r| {
+        open_room(r, now)
+            && rpc(Request::Inbox {
+                session: me.session.clone(),
+                room: Some(r.room.clone()),
+                limit: Some(1),
+                after: None,
+            })
+            .ok()
+            .and_then(|r| messages(r).ok())
+            .and_then(|m| m.into_iter().last())
+            .is_some_and(|m| m.from_session == me.session && m.expects_reply)
+    })
+}
+
+/// A room an answer can still arrive in: not halted by the loop guard, not closed, and recent.
+fn open_room(r: &RoomSummary, now: i64) -> bool {
+    !r.paused && !r.closed && r.last_ts.is_some_and(|t| now - t <= ASK_WINDOW_SECS)
+}
+
 /// The turn-boundary text: the same untrusted framing as a pushed wake
 /// ([`marrow_daemon::wake::render`]) around one flattened line per message.
 fn notice(me: &str, fresh: &[&Message]) -> String {
