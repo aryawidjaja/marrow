@@ -23,7 +23,15 @@ fn marrow(root: &Path, args: &[&str]) -> String {
 }
 
 fn hook(root: &Path, thread: &str, event: &str) -> String {
-    let args = ["watch", "--vendor", "codex", "--session", thread, "--event", event];
+    let args = [
+        "watch",
+        "--vendor",
+        "codex",
+        "--session",
+        thread,
+        "--event",
+        event,
+    ];
     marrow(root, &[&args[..], &["--wait", "10"]].concat())
 }
 
@@ -90,7 +98,9 @@ fn hooks_deliver_mid_turn_and_hold_the_turn_for_an_answer() {
     say("vs-b", &["--to", "codex-marrow", "Is the parser done?"]);
     let mid: Value = serde_json::from_str(&hook(root, "vs-a", "post-tool")).unwrap();
     assert_eq!(mid["hookSpecificOutput"]["hookEventName"], "PostToolUse");
-    let ctx = mid["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    let ctx = mid["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
     assert!(ctx.contains("Is the parser done?"), "{ctx}");
     assert_eq!(hook(root, "vs-a", "post-tool"), "", "shown once");
     // A was asked, it did not ask: Stop does not wait.
@@ -105,7 +115,10 @@ fn hooks_deliver_mid_turn_and_hold_the_turn_for_an_answer() {
     assert!(end["reason"].as_str().unwrap().contains("which branch?"));
 
     // A asks B and finishes its turn: Stop holds the turn until B answers, then hands it over.
-    say("vs-a", &["--to", "codex-marrow-2", "Can you review src/parse.rs?"]);
+    say(
+        "vs-a",
+        &["--to", "codex-marrow-2", "Can you review src/parse.rs?"],
+    );
     let waiting = std::thread::spawn({
         let root = root.clone();
         move || {
@@ -115,15 +128,24 @@ fn hooks_deliver_mid_turn_and_hold_the_turn_for_an_answer() {
     });
     std::thread::sleep(Duration::from_millis(2500));
     assert!(!waiting.is_finished(), "Stop returned before the answer");
-    say("vs-b", &["--to", "codex-marrow", "Reviewed: one nit on line 40."]);
+    say(
+        "vs-b",
+        &["--to", "codex-marrow", "Reviewed: one nit on line 40."],
+    );
     let (out, took) = waiting.join().unwrap();
     let answer: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(answer["decision"], "block");
-    assert!(answer["reason"].as_str().unwrap().contains("one nit on line 40"));
+    assert!(answer["reason"]
+        .as_str()
+        .unwrap()
+        .contains("one nit on line 40"));
     assert!(took < Duration::from_secs(8), "{took:?}");
 
     // Answered, or only an FYI from A: nothing left to wait for.
-    say("vs-a", &["--to", "codex-marrow-2", "--fyi", "Thanks, fixed."]);
+    say(
+        "vs-a",
+        &["--to", "codex-marrow-2", "--fyi", "Thanks, fixed."],
+    );
     let t = Instant::now();
     assert_eq!(hook(root, "vs-a", "stop"), "");
     assert!(t.elapsed() < Duration::from_secs(2));
@@ -131,7 +153,15 @@ fn hooks_deliver_mid_turn_and_hold_the_turn_for_an_answer() {
     // An unanswered question gives up at the deadline instead of holding the turn forever.
     say("vs-a", &["--to", "codex-marrow-2", "One more: tests too?"]);
     let t = Instant::now();
-    let args = ["watch", "--vendor", "codex", "--session", "vs-a", "--event", "stop"];
+    let args = [
+        "watch",
+        "--vendor",
+        "codex",
+        "--session",
+        "vs-a",
+        "--event",
+        "stop",
+    ];
     assert_eq!(marrow(root, &[&args[..], &["--wait", "3"]].concat()), "");
     assert!(t.elapsed() >= Duration::from_secs(3) && t.elapsed() < Duration::from_secs(6));
 

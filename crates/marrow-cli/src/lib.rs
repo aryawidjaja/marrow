@@ -12,7 +12,7 @@ use marrow_daemon::protocol::{Priority, Request, Response, SendRequest};
 use marrow_mcp::messaging;
 use marrow_memdocs::{Frontmatter, Memory, MemoryKind, Provenance, Scope, Status};
 use marrow_store::{knowledge_docs, ClaimScope, Query, Store};
-use serde_json::json;
+use serde_json::{json, Value};
 
 mod codex_hooks;
 mod enrich;
@@ -1333,22 +1333,23 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             event,
             wait,
         } => {
-            let session = if stdin {
-                hook_payload()["session_id"]
-                    .as_str()
-                    .map(String::from)
-                    .unwrap_or(session)
-            } else {
-                session
-            };
+            let payload = if stdin { hook_payload() } else { Value::Null };
+            let session = payload["session_id"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or(session);
             let ext = (session != "cli").then(|| session.clone());
             let project = messaging::project_key(&cli.root);
             let vendor = messaging::vendor_from(&vendor);
             match event.as_str() {
                 "prompt" => {}
                 // Mid-turn: messages only (the activity report waits for the next prompt), as
-                // extra context the model sees with its next request.
+                // extra context the model sees with its next request. A subagent's tool call
+                // carries its parent's session id plus an `agent_id`: the mail is the parent's.
                 "post-tool" => {
+                    if payload["agent_id"].as_str().is_some_and(|a| !a.is_empty()) {
+                        return Ok(());
+                    }
                     if let Some(text) = messaging::turn_notice(&project, vendor, ext) {
                         let j = json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}});
                         writeln!(out, "{j}").ok();
