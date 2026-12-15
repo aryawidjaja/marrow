@@ -236,6 +236,14 @@ pub enum Cmd {
         /// The agent product running this hook: claude-code, codex, opencode, cursor.
         #[arg(long, default_value = "claude-code")]
         vendor: String,
+        /// The hook this runs as: prompt (UserPromptSubmit), post-tool (PostToolUse: messages
+        /// only, mid-turn) or stop (Stop: hands the agent unread messages as its next prompt, and
+        /// waits for an answer to its own open question when nothing can push into it).
+        #[arg(long, default_value = "prompt")]
+        event: String,
+        /// Stop only: the longest wait for that answer, in seconds.
+        #[arg(long, default_value_t = 540)]
+        wait: u64,
     },
     /// Choose the search backend: `none`/`hash` (keyword, default) or `fastembed`/`http`
     /// (semantic). Semantic needs a binary built with the matching feature.
@@ -1322,6 +1330,8 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             session,
             stdin,
             vendor,
+            event,
+            wait,
         } => {
             let session = if stdin {
                 hook_payload()["session_id"]
@@ -1334,6 +1344,36 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<(), String> {
             let ext = (session != "cli").then(|| session.clone());
             let project = messaging::project_key(&cli.root);
             let vendor = messaging::vendor_from(&vendor);
+            match event.as_str() {
+                "prompt" => {}
+                // Mid-turn: messages only (the activity report waits for the next prompt), as
+                // extra context the model sees with its next request.
+                "post-tool" => {
+                    if let Some(text) = messaging::turn_notice(&project, vendor, ext) {
+                        let j = json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}});
+                        writeln!(out, "{j}").ok();
+                    }
+                    return Ok(());
+                }
+                // Turn end: unread mail becomes the next prompt ({"decision":"block"} continues
+                // the turn with `reason` as a new user prompt). Printing nothing lets it stop.
+                "stop" => {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+                    loop {
+                        if let Some(text) = messaging::turn_notice(&project, vendor, ext.clone()) {
+                            writeln!(out, "{}", json!({"decision": "block", "reason": text})).ok();
+                            return Ok(());
+                        }
+                        if std::time::Instant::now() >= deadline
+                            || !messaging::awaits_reply(&project, vendor, ext.clone())
+                        {
+                            return Ok(());
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                }
+                other => return Err(format!("unknown hook event `{other}`")),
+            }
             if let (true, Some(id)) = (stdin, &ext) {
                 messaging::revive(&project, vendor, id);
             }

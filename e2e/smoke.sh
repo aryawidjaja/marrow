@@ -420,6 +420,8 @@ check "setup preserved the user's existing settings" "$merged" '"model"'
 check "setup registered the MCP server through the claude CLI" "$(cat "$stub_log")" "claude mcp add marrow -s user -- $marrow_mcp --root ."
 check "setup wired the Codex MCP server" "$(cat "$proj5/.codex/config.toml")" "[mcp_servers.marrow]"
 check "setup wired the Codex hooks" "$(cat "$proj5/.codex/hooks.json")" "session register --vendor codex --stdin"
+check "setup wired the Codex mid-turn hook" "$(cat "$proj5/.codex/hooks.json")" "watch --event post-tool --vendor codex --stdin"
+check "setup wired the Codex turn-end hook" "$(cat "$proj5/.codex/hooks.json")" "watch --event stop --vendor codex --stdin"
 check "setup tells Codex users about its hooks" "$setup_out" "/hooks"
 absent "setup no longer claims Codex has no hooks" "$setup_out" "Codex has no hooks"
 unsetup_out="$("$marrow" --root "$proj5" uninstall 2>&1 || true)"
