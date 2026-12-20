@@ -767,7 +767,6 @@ mod tests {
     fn a_remote_human_never_resets_the_loop_guard_and_principals_are_capped() {
         let dir = tempfile::tempdir().unwrap();
         let lim = crate::guard::Limits {
-            max_agent_turns: 2,
             rate_max: 3,
             ..Default::default()
         };
@@ -787,7 +786,7 @@ mod tests {
             r => panic!("{r:?}"),
         };
         let (a, b) = (reg("a"), reg("b"));
-        let say = |from: &str, room: Option<&str>, body: &str| {
+        let send = |from: &str, room: Option<&str>, body: &str, close: bool| {
             d.send(SendRequest {
                 from: from.into(),
                 project: "/p".into(),
@@ -802,13 +801,17 @@ mod tests {
                 in_reply_to: None,
                 expects_reply: true,
                 priority: Priority::Now,
-                close: false,
+                close,
             })
             .unwrap()
         };
+        let say = |from: &str, room: Option<&str>, body: &str| send(from, room, body, false);
         let room = say(&a, None, "one alpha").0.room;
         assert_eq!(say(&b, Some(&room), "two beta").1.len(), 1);
-        assert!(say(&a, Some(&room), "three gamma").1.is_empty(), "paused");
+        // Both agents close the room: from then on they do not wake each other there.
+        send(&a, Some(&room), "three gamma, closing", true);
+        send(&b, Some(&room), "closing too", true);
+        assert!(say(&a, Some(&room), "four delta").1.is_empty(), "closed");
 
         let remote = Remote {
             url: "http://127.0.0.1:1".into(),
@@ -847,8 +850,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            say(&a, Some(&room), "four delta").1.is_empty(),
-            "still paused"
+            say(&a, Some(&room), "five epsilon").1.is_empty(),
+            "still closed"
         );
         // A local person does.
         assert_eq!(say("human", Some(&room), "carry on").1.len(), 2);

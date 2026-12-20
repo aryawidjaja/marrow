@@ -75,6 +75,7 @@ fn unread(session: &str) -> Vec<Message> {
         room: None,
         limit: Some(200),
         after: None,
+        before: None,
     }) {
         Ok(Response::Messages(m)) => m,
         r => panic!("{r:?}"),
@@ -157,7 +158,6 @@ fn every_message_is_shown_once_and_never_lost() {
     let listener = UnixListener::bind(home.path().join("run/marrowd.sock")).unwrap();
     let limits = Limits {
         rate_max: 10_000,
-        max_agent_turns: 10_000,
         ..Limits::default()
     };
     // No wake log: the real workers and the real Claude adapter deliver.

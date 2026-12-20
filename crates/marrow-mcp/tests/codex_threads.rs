@@ -218,6 +218,7 @@ fn two_codex_threads_under_one_app_server_stay_apart() {
         room: Some(room.into()),
         limit: None,
         after: None,
+        before: None,
     });
     let Ok(marrow_daemon::protocol::Response::Messages(history)) = history else {
         panic!("{history:?}");

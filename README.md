@@ -77,8 +77,10 @@ briefing and by `marrow list-stale`.
 
 Sessions open rooms, ask questions and hand work over with the `mem_ask` and `mem_reply` tools. A local
 daemon, `marrowd`, delivers each message and wakes an idle Claude Code or Codex session, so it
-answers without waiting for you to type. Other clients (opencode, Cursor) see messages when they call `mem_inbox`. A room pauses after 12 agent
-turns without a person, and only a person can resume it.
+answers without waiting for you to type. Other clients (opencode, Cursor) see messages when they call `mem_inbox`. Agents can work through a
+long task together for as long as it takes: there is no turn limit, and every message is kept. Reading
+a long room back stays short (the newest messages in full, older ones one line each, any of them
+opened in full on request). Courtesy replies ("ok", "thanks") and repeats never wake anyone.
 
 ### A team store that is private by default
 

@@ -6,11 +6,12 @@
 //! 1. `expects_reply == false` → no wake.
 //! 2. Pure acknowledgement/closure body → `MsgKind::Ack`, no wake.
 //! 3. Room closed (every agent sent `close`) → no wake until a human posts.
-//! 4. Human-reset budget: > `max_agent_turns` waking agent messages since the last human → pause.
-//! 5. Reply depth > `max_depth` without a human in the chain → no wake.
-//! 6. Echo (same sender+room+normalised body within the window) → no wake;
-//!    per (sender → recipient) rate limit → Recorded.
-//! 7. Never wake the sender, never wake a dead session.
+//! 4. Echo (same sender+room+normalised body within the window) → no wake;
+//!    per (sender → recipient) rate limit → Recorded (delivered at the next turn, never dropped).
+//! 5. Never wake the sender, never wake a dead session.
+//!
+//! There is no turn budget and no reply-depth cap: a long piece of work between agents runs as
+//! long as it has content. Loops of pure courtesy end at rule 2, repeats at rule 4.
 //!
 //! One exception to rule 1: an FYI that answers an open question wakes the agent who asked
 //! ([`answer_wakes`]), so an asker never sits idle on a reply it is waiting for. It fires once per
@@ -22,15 +23,11 @@ use sha2::{Digest, Sha256};
 /// Every tunable in one place. Env overrides exist for tests only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    pub max_agent_turns: u32,
-    pub max_depth: u32,
     pub echo_window_secs: i64,
     pub rate_max: u32,
     pub rate_window_secs: i64,
 }
 
-pub const MAX_AGENT_TURNS: u32 = 12;
-pub const MAX_DEPTH: u32 = 8;
 pub const ECHO_WINDOW_SECS: i64 = 600;
 pub const RATE_MAX: u32 = 6;
 pub const RATE_WINDOW_SECS: i64 = 60;
@@ -40,8 +37,6 @@ pub const ACK_MAX_CHARS: usize = 160;
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            max_agent_turns: MAX_AGENT_TURNS,
-            max_depth: MAX_DEPTH,
             echo_window_secs: ECHO_WINDOW_SECS,
             rate_max: RATE_MAX,
             rate_window_secs: RATE_WINDOW_SECS,
@@ -50,8 +45,8 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// Defaults, overridable via `MARROWD_MAX_AGENT_TURNS`, `MARROWD_MAX_DEPTH`,
-    /// `MARROWD_ECHO_WINDOW_SECS`, `MARROWD_RATE_MAX`, `MARROWD_RATE_WINDOW_SECS` (tests only).
+    /// Defaults, overridable via `MARROWD_ECHO_WINDOW_SECS`, `MARROWD_RATE_MAX`,
+    /// `MARROWD_RATE_WINDOW_SECS` (tests only).
     pub fn from_env() -> Self {
         fn get<T: std::str::FromStr>(k: &str, d: T) -> T {
             std::env::var(k)
@@ -61,8 +56,6 @@ impl Limits {
         }
         let d = Limits::default();
         Limits {
-            max_agent_turns: get("MARROWD_MAX_AGENT_TURNS", d.max_agent_turns),
-            max_depth: get("MARROWD_MAX_DEPTH", d.max_depth),
             echo_window_secs: get("MARROWD_ECHO_WINDOW_SECS", d.echo_window_secs),
             rate_max: get("MARROWD_RATE_MAX", d.rate_max),
             rate_window_secs: get("MARROWD_RATE_WINDOW_SECS", d.rate_window_secs),
@@ -264,10 +257,7 @@ pub fn classify(body: &str) -> MsgKind {
 /// Room state the guard reads (and the server persists).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RoomState {
-    pub paused: bool,
     pub closed: bool,
-    /// Agent messages that woke someone since the last human message.
-    pub agent_turns: u32,
 }
 
 /// Facts about the message being sent.
@@ -276,8 +266,6 @@ pub struct MsgFacts {
     pub from_human: bool,
     pub expects_reply: bool,
     pub kind: MsgKind,
-    /// `in_reply_to` chain length since the last human message (0 = not a reply).
-    pub depth: u32,
     /// Same sender + room + normalised body seen within the echo window.
     pub echo: bool,
     pub priority: Priority,
@@ -292,13 +280,11 @@ pub enum RoomVerdict {
     Record(&'static str),
     /// Stored, no wakes.
     Suppress(&'static str),
-    /// Budget exceeded: the server pauses the room (System message) and wakes no one.
-    Pause,
 }
 
-/// Rules 1–6a at message level. Humans bypass the room rules (3–6): a human message is what
-/// reopens and un-pauses a room, so the server resets the room state BEFORE calling this.
-pub fn decide_message(m: &MsgFacts, room: &RoomState, lim: &Limits) -> RoomVerdict {
+/// Rules 1–4a at message level. Humans bypass the room rules (3–4): a human message is what
+/// reopens a room, so the server resets the room state BEFORE calling this.
+pub fn decide_message(m: &MsgFacts, room: &RoomState) -> RoomVerdict {
     if !m.expects_reply {
         return RoomVerdict::Suppress(NO_REPLY);
     }
@@ -308,15 +294,6 @@ pub fn decide_message(m: &MsgFacts, room: &RoomState, lim: &Limits) -> RoomVerdi
     if !m.from_human {
         if room.closed {
             return RoomVerdict::Suppress("room closed");
-        }
-        if room.paused {
-            return RoomVerdict::Suppress("room paused");
-        }
-        if room.agent_turns >= lim.max_agent_turns {
-            return RoomVerdict::Pause;
-        }
-        if m.depth > lim.max_depth {
-            return RoomVerdict::Suppress("reply depth");
         }
         if m.echo {
             return RoomVerdict::Suppress("duplicate");
@@ -333,14 +310,13 @@ pub const NO_REPLY: &str = "no reply expected";
 
 /// The exception to rule 1: a content FYI still wakes a recipient that is `waiting` on this
 /// sender, i.e. its latest message in the room asked for a reply and the sender has not posted
-/// there since. Acknowledgements, echoes, paused and closed rooms and `later` messages stay
+/// there since. Acknowledgements, echoes, closed rooms and `later` messages stay
 /// quiet; the per-recipient checks still apply.
 pub fn answer_wakes(verdict: RoomVerdict, m: &MsgFacts, room: &RoomState, waiting: bool) -> bool {
     verdict == RoomVerdict::Suppress(NO_REPLY)
         && m.kind == MsgKind::Normal
         && waiting
         && !m.echo
-        && !room.paused
         && !room.closed
         && m.priority == Priority::Now
 }
@@ -354,7 +330,7 @@ pub enum RecipientVerdict {
     Suppress(&'static str),
 }
 
-/// Rules 6b and 7: self, liveness, per-pair rate limit (`recent_wakes` = wakes from this sender to
+/// Rules 4b and 5: self, liveness, per-pair rate limit (`recent_wakes` = wakes from this sender to
 /// this recipient within the rate window; humans are not rate limited).
 pub fn decide_recipient(
     is_self: bool,
@@ -383,14 +359,11 @@ mod tests {
             from_human: false,
             expects_reply: true,
             kind,
-            depth: 0,
             echo: false,
             priority: Priority::Now,
         }
     }
     const L: Limits = Limits {
-        max_agent_turns: MAX_AGENT_TURNS,
-        max_depth: MAX_DEPTH,
         echo_window_secs: ECHO_WINDOW_SECS,
         rate_max: RATE_MAX,
         rate_window_secs: RATE_WINDOW_SECS,
@@ -472,11 +445,8 @@ mod tests {
             &open,
             true
         ));
-        let paused = RoomState {
-            paused: true,
-            ..Default::default()
-        };
-        assert!(!answer_wakes(fyi, &m, &paused, true));
+        let closed = RoomState { closed: true };
+        assert!(!answer_wakes(fyi, &m, &closed, true));
         let mut echo = m;
         echo.echo = true;
         assert!(!answer_wakes(fyi, &echo, &open, true));
@@ -490,7 +460,7 @@ mod tests {
         let mut m = facts(MsgKind::Normal);
         m.expects_reply = false;
         assert_eq!(
-            decide_message(&m, &RoomState::default(), &L),
+            decide_message(&m, &RoomState::default()),
             RoomVerdict::Suppress("no reply expected")
         );
     }
@@ -499,75 +469,46 @@ mod tests {
     fn rule2_ack_never_wakes_even_from_humans() {
         let mut m = facts(MsgKind::Ack);
         assert!(matches!(
-            decide_message(&m, &RoomState::default(), &L),
+            decide_message(&m, &RoomState::default()),
             RoomVerdict::Suppress(_)
         ));
         m.from_human = true;
         assert!(matches!(
-            decide_message(&m, &RoomState::default(), &L),
+            decide_message(&m, &RoomState::default()),
             RoomVerdict::Suppress(_)
         ));
     }
 
     #[test]
     fn rule3_closed_room_blocks_agents_not_humans() {
-        let room = RoomState {
-            closed: true,
-            ..Default::default()
-        };
+        let room = RoomState { closed: true };
         let mut m = facts(MsgKind::Normal);
         assert_eq!(
-            decide_message(&m, &room, &L),
+            decide_message(&m, &room),
             RoomVerdict::Suppress("room closed")
         );
         m.from_human = true;
-        assert_eq!(decide_message(&m, &room, &L), RoomVerdict::Wake);
+        assert_eq!(decide_message(&m, &room), RoomVerdict::Wake);
+    }
+
+    /// A long working conversation between agents is never cut off: no turn budget, no depth cap.
+    #[test]
+    fn long_agent_conversations_keep_waking() {
+        let room = RoomState::default();
+        for i in 0..500 {
+            let m = facts(classify(&format!(
+                "Step {i}: the parser now handles case {i}; can you check it?"
+            )));
+            assert_eq!(decide_message(&m, &room), RoomVerdict::Wake, "message {i}");
+        }
     }
 
     #[test]
-    fn rule4_budget_pauses_then_paused_suppresses() {
-        let m = facts(MsgKind::Normal);
-        let under = RoomState {
-            agent_turns: MAX_AGENT_TURNS - 1,
-            ..Default::default()
-        };
-        assert_eq!(decide_message(&m, &under, &L), RoomVerdict::Wake);
-        let at = RoomState {
-            agent_turns: MAX_AGENT_TURNS,
-            ..Default::default()
-        };
-        assert_eq!(decide_message(&m, &at, &L), RoomVerdict::Pause);
-        let paused = RoomState {
-            paused: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            decide_message(&m, &paused, &L),
-            RoomVerdict::Suppress("room paused")
-        );
-    }
-
-    #[test]
-    fn rule5_depth() {
-        let mut m = facts(MsgKind::Normal);
-        m.depth = MAX_DEPTH;
-        assert_eq!(
-            decide_message(&m, &RoomState::default(), &L),
-            RoomVerdict::Wake
-        );
-        m.depth = MAX_DEPTH + 1;
-        assert_eq!(
-            decide_message(&m, &RoomState::default(), &L),
-            RoomVerdict::Suppress("reply depth")
-        );
-    }
-
-    #[test]
-    fn rule6_echo_and_rate() {
+    fn rule4_echo_and_rate() {
         let mut m = facts(MsgKind::Normal);
         m.echo = true;
         assert_eq!(
-            decide_message(&m, &RoomState::default(), &L),
+            decide_message(&m, &RoomState::default()),
             RoomVerdict::Suppress("duplicate")
         );
         assert_eq!(
@@ -585,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn rule7_self_and_dead() {
+    fn rule5_self_and_dead() {
         assert_eq!(
             decide_recipient(true, true, false, 0, &L),
             RecipientVerdict::Suppress("sender")
@@ -601,7 +542,7 @@ mod tests {
         let mut m = facts(MsgKind::Normal);
         m.priority = Priority::Later;
         assert_eq!(
-            decide_message(&m, &RoomState::default(), &L),
+            decide_message(&m, &RoomState::default()),
             RoomVerdict::Record("later")
         );
     }
@@ -616,18 +557,11 @@ mod tests {
             "great, all set",
             "thanks!",
         ];
-        let mut room = RoomState::default();
+        let room = RoomState::default();
         let mut woke = 0;
-        for (i, body) in replies.iter().cycle().take(100).enumerate() {
-            let m = MsgFacts {
-                depth: i as u32,
-                ..facts(classify(body))
-            };
-            match decide_message(&m, &room, &L) {
-                RoomVerdict::Wake => {
-                    woke += 1;
-                    room.agent_turns += 1;
-                }
+        for body in replies.iter().cycle().take(100) {
+            match decide_message(&facts(classify(body)), &room) {
+                RoomVerdict::Wake => woke += 1,
                 _ => break,
             }
         }

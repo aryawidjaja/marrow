@@ -104,11 +104,7 @@ fn channel_is_served_from_the_daemon() {
     paths::ensure_private_dir(&paths::run_dir()).unwrap();
     paths::ensure_private_dir(&paths::daemon_dir()).unwrap();
     let listener = std::os::unix::net::UnixListener::bind(paths::socket_path()).unwrap();
-    let limits = Limits {
-        max_agent_turns: 2,
-        ..Limits::default()
-    };
-    let daemon = server::Daemon::open(&paths::db_path(), limits, None).unwrap();
+    let daemon = server::Daemon::open(&paths::db_path(), Limits::default(), None).unwrap();
     let (stop, _keep) = std::os::unix::net::UnixStream::pair().unwrap();
     std::thread::spawn(move || {
         let _ = server::serve(daemon, listener, stop.as_raw_fd(), 600);
@@ -145,7 +141,8 @@ fn channel_is_served_from_the_daemon() {
         post(root, "/api/channel/send", json!({ "body": "x" })).0,
         500
     );
-    assert_eq!(post(root, "/api/channel/resume", json!({})).0, 500);
+    // Nothing pauses a room any more, so there is nothing to resume.
+    assert_eq!(post(root, "/api/channel/resume", json!({})).0, 404);
 
     // A person starts a room: addressed to everyone, with a delivery per agent.
     let (status, sent) = post(
@@ -189,23 +186,15 @@ fn channel_is_served_from_the_daemon() {
     // The stream's view: exactly that room changed.
     assert_eq!(watch.poll(root), [json!({ "room": room })]);
 
-    // Agents go back and forth past the budget: the guard pauses the room.
-    for i in 0..4 {
+    // Agents go back and forth for as long as the work takes: the room never pauses.
+    for i in 0..30 {
         let from = if i % 2 == 0 { &a } else { &b };
         agent_says(&project, from, &room, &format!("Can you check step {i}?"));
     }
     let v = get(root, "/api/channel");
-    assert_eq!(v["rooms"][0]["paused"], true, "{v}");
+    assert_eq!(v["rooms"][0]["paused"], false, "{v}");
+    assert_eq!(v["rooms"][0]["message_count"], 32, "{v}");
     assert_eq!(watch.poll(root), [json!({ "room": room })]);
-
-    // Only a person resumes it.
-    let (status, r) = post(root, "/api/channel/resume", json!({ "thread": room }));
-    assert_eq!(status, 200, "{r}");
-    assert_eq!(get(root, "/api/channel")["rooms"][0]["paused"], false);
-    assert_eq!(
-        post(root, "/api/channel/resume", json!({ "thread": "nope" })).0,
-        500
-    );
 
     // A session arriving is a presence change.
     watch.poll(root);

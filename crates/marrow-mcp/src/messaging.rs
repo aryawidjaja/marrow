@@ -17,9 +17,6 @@
 //!
 //! opencode is built the same way (one server, many sessions) and is told apart the same way,
 //! by the session id in `_meta`; without one, all sessions of that server share one session.
-//!
-//! `Resume` is deliberately never reachable from here: only a person (CLI/dashboard) un-pauses a
-//! room the loop guard halted.
 
 use std::path::{Path, PathBuf};
 
@@ -38,6 +35,14 @@ const NOTICE_LINES: usize = 5;
 const NOTICE_SHOW: usize = NOTICE_LINES - 2;
 /// Unread messages the turn-boundary hook looks at (the daemon's page limit).
 const NOTICE_WINDOW: u32 = 200;
+/// A room read gives this many of its newest messages in full and the rest of the page one line
+/// each, so a long room never floods the reader. Nothing is cut: any message opens in full by id,
+/// and `before` pages further back.
+const ROOM_FULL: usize = 20;
+/// Messages per page of room history (the daemon's page limit).
+const ROOM_PAGE: u32 = 200;
+/// Body length on a compacted room line.
+const ROOM_LINE_CHARS: usize = 200;
 
 pub fn definitions() -> Vec<Value> {
     let def = |name: &str, desc: &str, schema: Value| json!({"name": name, "description": desc, "inputSchema": schema});
@@ -65,14 +70,16 @@ pub fn definitions() -> Vec<Value> {
             },
             "required": ["room", "body"]
         })),
-        def("mem_inbox", "Unread messages addressed to you: one line each, bodies cut at 300 chars. Pass `room` for that room's full history, or ack=true once you have handled them.", json!({
+        def("mem_inbox", "Your unread messages, one line each. `room`: its history (id: one in full; before: older). ack=true once handled.", json!({
             "type": "object",
             "properties": {
                 "room": {"type": "string"},
+                "id": {"type": "integer"},
+                "before": {"type": "integer"},
                 "ack": {"type": "boolean"}
             }
         })),
-        def("mem_rooms", "Rooms in this project, most recent first: id, topic, members, unread, last message, paused/closed.", json!({
+        def("mem_rooms", "Rooms in this project, most recent first: id, topic, members, unread, last message, closed.", json!({
             "type": "object",
             "properties": {"limit": {"type": "integer", "description": "default 20"}}
         })),
@@ -562,13 +569,14 @@ fn ask(me: &SessionInfo, args: &Value) -> Result<String, Fail> {
 fn reply(me: &SessionInfo, args: &Value) -> Result<String, Fail> {
     let room = required(args, "room")?;
     let body = required(args, "body")?;
-    // Thread the reply onto the latest message from someone else, so the daemon's depth guard
-    // and read receipts work without the agent tracking message ids.
+    // Thread the reply onto the latest message from someone else, so the reply chain and read
+    // receipts work without the agent tracking message ids.
     let parent = match rpc(Request::Inbox {
         session: me.session.clone(),
         room: Some(room.clone()),
         limit: Some(20),
         after: None,
+        before: None,
     })? {
         Response::Messages(m) => m
             .iter()
@@ -641,21 +649,70 @@ fn messages(r: Response) -> Result<Vec<Message>, Fail> {
 
 fn inbox(me: &SessionInfo, args: &Value) -> Result<String, Fail> {
     if let Some(room) = s(args, "room") {
-        let msgs = messages(rpc(Request::Inbox {
-            session: me.session.clone(),
-            room: Some(room.clone()),
-            limit: Some(100),
-            after: None,
-        })?)?;
-        let mut out = format!("room {room}: {} message(s)\n", msgs.len());
-        for m in &msgs {
-            // Quoted as a wake quotes it: only a `#id` line is a message's header.
-            out.push_str(&format!(
+        let page = |limit: u32, before: Option<i64>| -> Result<Vec<Message>, Fail> {
+            messages(rpc(Request::Inbox {
+                session: me.session.clone(),
+                room: Some(room.clone()),
+                limit: Some(limit),
+                after: None,
+                before,
+            })?)
+        };
+        // Quoted as a wake quotes it: only a `#id` line is a message's header.
+        let full = |m: &Message| {
+            format!(
                 "#{} {}{}:\n{}\n",
                 m.id,
                 marrow_daemon::wake::one_line(&m.from_label),
                 flags(m),
                 marrow_daemon::wake::quote(&m.body)
+            )
+        };
+        if let Some(id) = args.get("id").and_then(Value::as_i64) {
+            return match page(1, Some(id.saturating_add(1)))?.pop() {
+                Some(m) if m.id == id => Ok(full(&m)),
+                _ => Ok(format!("no message #{id} in room {room}")),
+            };
+        }
+        let before = args.get("before").and_then(Value::as_i64);
+        let msgs = page(ROOM_PAGE, before)?;
+        let (Some(first), Some(last)) = (msgs.first(), msgs.last()) else {
+            return Ok(format!(
+                "room {room}: no messages{}",
+                if before.is_some() { " before that" } else { "" }
+            ));
+        };
+        let mut out = format!(
+            "room {room}: messages #{}–#{}{}\n",
+            first.id,
+            last.id,
+            if before.is_some() {
+                " (an older page)"
+            } else {
+                ""
+            }
+        );
+        let split = msgs.len().saturating_sub(ROOM_FULL);
+        if split > 0 {
+            out.push_str("Earlier, one line each; mem_inbox(room, id) opens one in full:\n");
+            for m in &msgs[..split] {
+                out.push_str(&format!(
+                    "#{} {}{}: {}\n",
+                    m.id,
+                    marrow_daemon::wake::one_line(&m.from_label),
+                    flags(m),
+                    one_line(&m.body, ROOM_LINE_CHARS)
+                ));
+            }
+            out.push_str("Latest, in full:\n");
+        }
+        for m in &msgs[split..] {
+            out.push_str(&full(m));
+        }
+        if msgs.len() as u32 == ROOM_PAGE {
+            out.push_str(&format!(
+                "Older messages: mem_inbox(room, before={}).\n",
+                first.id
             ));
         }
         // The read cursor is one per session: moving it to this room's newest message would
@@ -671,6 +728,7 @@ fn inbox(me: &SessionInfo, args: &Value) -> Result<String, Fail> {
         room: None,
         limit: Some(PAGE),
         after: None,
+        before: None,
     })?)?;
     if msgs.is_empty() {
         return Ok(format!("no unread messages (you are {})", me.label));
@@ -721,9 +779,6 @@ pub fn render_rooms(rooms: &[RoomSummary]) -> String {
         let mut state = String::new();
         if r.unread > 0 {
             state.push_str(&format!(", {} unread", r.unread));
-        }
-        if r.paused {
-            state.push_str(", PAUSED (a person must resume)");
         }
         if r.closed {
             state.push_str(", closed");
@@ -827,6 +882,7 @@ pub fn turn_notice(project: &str, vendor: Vendor, external_id: Option<String>) -
                 room: None,
                 limit: Some(NOTICE_WINDOW),
                 after: Some(after),
+                before: None,
             })
             .ok()?,
         )
@@ -923,6 +979,7 @@ pub fn awaits_reply(project: &str, vendor: Vendor, external_id: Option<String>) 
                 room: Some(r.room.clone()),
                 limit: Some(1),
                 after: None,
+                before: None,
             })
             .ok()
             .and_then(|r| messages(r).ok())
@@ -931,9 +988,9 @@ pub fn awaits_reply(project: &str, vendor: Vendor, external_id: Option<String>) 
     })
 }
 
-/// A room an answer can still arrive in: not halted by the loop guard, not closed, and recent.
+/// A room an answer can still arrive in: not closed, and recent.
 fn open_room(r: &RoomSummary, now: i64) -> bool {
-    !r.paused && !r.closed && r.last_ts.is_some_and(|t| now - t <= ASK_WINDOW_SECS)
+    !r.closed && r.last_ts.is_some_and(|t| now - t <= ASK_WINDOW_SECS)
 }
 
 /// The turn-boundary text: the same untrusted framing as a pushed wake

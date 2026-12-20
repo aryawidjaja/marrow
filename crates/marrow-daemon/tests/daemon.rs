@@ -158,25 +158,22 @@ fn spawned_daemon_end_to_end() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(wake_lines(&log), 2);
 
-    // Budget: fresh content keeps waking until 12 agent turns, then the room pauses.
-    let mut turns = 1;
-    loop {
+    // No budget: agents working through a long task keep reaching each other, turn after turn,
+    // and the room never pauses.
+    for turn in 1..=30 {
         let r = send(
-            &s[turns % 3].session,
+            &s[turn % 3].session,
             &[],
             Some(&room),
-            &format!("progress note {turns}: module {turns} finished"),
+            &format!("progress note {turn}: module {turn} finished"),
         );
-        if r.deliveries
-            .iter()
-            .all(|d| d.state == DeliveryState::Suppressed)
-        {
-            break;
-        }
-        turns += 1;
-        assert!(turns < 40);
+        assert!(
+            r.deliveries
+                .iter()
+                .all(|d| d.state != DeliveryState::Suppressed),
+            "turn {turn}: {r:?}"
+        );
     }
-    assert_eq!(turns, 12);
     let rooms = match call(Request::Rooms {
         session: Some(s[0].session.clone()),
         project: "/proj".into(),
@@ -186,20 +183,7 @@ fn spawned_daemon_end_to_end() {
         r => panic!("{r:?}"),
     };
     let summary = rooms.iter().find(|x| x.room == room).unwrap();
-    assert!(summary.paused && summary.participants.len() == 3 && summary.unread > 0);
-    assert_eq!(call(Request::Resume { room: room.clone() }), Response::Ok);
-    let r = send(
-        &s[1].session,
-        &[],
-        Some(&room),
-        "after resume: rebasing onto main now",
-    );
-    assert!(
-        r.deliveries
-            .iter()
-            .all(|d| d.note.as_deref() == Some("waking")),
-        "{r:?}"
-    );
+    assert!(!summary.paused && summary.participants.len() == 3 && summary.unread > 0);
 
     // Inbox + per-session cursor.
     let unread = |sess: &str| match call(Request::Inbox {
@@ -207,6 +191,7 @@ fn spawned_daemon_end_to_end() {
         room: None,
         limit: Some(200),
         after: None,
+        before: None,
     }) {
         Response::Messages(m) => m,
         r => panic!("{r:?}"),
