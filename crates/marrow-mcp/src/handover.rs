@@ -364,6 +364,7 @@ fn build(store: &Store, root: &Path, to: Option<&str>, since_secs: i64) -> Resul
                     room: Some(r.room.clone()),
                     limit: Some(100),
                     after: None,
+                    before: None,
                 }) else {
                     continue;
                 };
@@ -374,12 +375,11 @@ fn build(store: &Store, root: &Path, to: Option<&str>, since_secs: i64) -> Resul
                     continue;
                 }
                 threads.push(format!(
-                    "- [room {}] {} — #{} from {} awaits a reply{}: \"{}\"\n",
+                    "- [room {}] {} — #{} from {} awaits a reply: \"{}\"\n",
                     one_line(&r.room),
                     one_line(r.topic.as_deref().unwrap_or("-")),
                     last.id,
                     one_line(&last.from_label),
-                    if r.paused { " (room paused)" } else { "" },
                     clip(&last.body, 100)
                 ));
             }

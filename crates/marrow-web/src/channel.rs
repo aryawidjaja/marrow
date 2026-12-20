@@ -63,6 +63,7 @@ pub(crate) fn get(root: &Path, query: &HashMap<String, String>) -> Result<Respon
             room: Some(room.clone()),
             limit: Some(MESSAGES),
             after: None,
+            before: None,
         })?;
         let Reply::Messages(messages) = reply else {
             return Ok(unexpected(reply));
@@ -131,9 +132,6 @@ pub(crate) fn get(root: &Path, query: &HashMap<String, String>) -> Result<Respon
         "daemon": true,
         "rooms": rooms,
         "presence": presence,
-        // The budget the loop guard pauses a room at, for the banner. A daemon started with a
-        // test override may differ; the pause notice in the room carries the exact number.
-        "max_agent_turns": marrow_daemon::guard::MAX_AGENT_TURNS,
     })))
 }
 
@@ -197,19 +195,6 @@ pub(crate) fn send(root: &Path, v: &Value) -> Response {
     }
 }
 
-/// `POST /api/channel/resume`: un-pause a room the loop guard halted. Only this endpoint (a
-/// person at the dashboard) and the CLI do this; agents have no such tool.
-pub(crate) fn resume(v: &Value) -> Response {
-    let Some(room) = text(v, "thread") else {
-        return error("resume needs a thread");
-    };
-    match call(&Request::Resume { room: room.into() }) {
-        Ok(Reply::Ok) => json_ok(json!({ "ok": true, "thread": room })),
-        Ok(other) => unexpected(other),
-        Err(e) => error(&e),
-    }
-}
-
 /// What one stream last saw, so each poll reports only the difference.
 #[derive(Default)]
 pub struct ChannelWatch {
@@ -255,6 +240,7 @@ fn latest(room: &str) -> Option<i64> {
         room: Some(room.into()),
         limit: Some(1),
         after: None,
+        before: None,
     }) {
         Ok(Reply::Messages(m)) => m.last().map(|m| m.id),
         _ => None,

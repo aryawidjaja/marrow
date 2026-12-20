@@ -50,8 +50,7 @@ pub fn route(default_root: Option<&Path>, method: &str, target: &str, body: &str
         ("POST", "/api/project/init") => return hub_init(body),
         ("POST", "/api/project/share") => return project_share(body),
         ("POST", "/api/project/unshare") => return project_unshare(body),
-        ("POST", "/api/channel/send") => return channel_post(default_root, &query, body, false),
-        ("POST", "/api/channel/resume") => return channel_post(default_root, &query, body, true),
+        ("POST", "/api/channel/send") => return channel_post(default_root, &query, body),
         _ => {}
     }
 
@@ -293,22 +292,16 @@ fn channel(default_root: Option<&Path>, query: &HashMap<String, String>) -> Resp
     ledger_channel(default_root, query, &notice)
 }
 
-/// Human actions (post, resume). They exist only on the daemon: the fallback is read-only.
+/// A person's post. It exists only on the daemon: the fallback is read-only.
 fn channel_post(
     default_root: Option<&Path>,
     query: &HashMap<String, String>,
     body: &str,
-    resume: bool,
 ) -> Response {
     let Some(root) = project_root(default_root, query.get("project").map(String::as_str)) else {
         return error("no project — pass ?project=<name> or start marrow-serve with --root");
     };
-    let v = parse_body(body);
-    if resume {
-        channel::resume(&v)
-    } else {
-        channel::send(&root, &v)
-    }
+    channel::send(&root, &parse_body(body))
 }
 
 fn ledger_channel(

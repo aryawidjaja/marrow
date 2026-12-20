@@ -416,11 +416,6 @@
   #channel .channel-title button { font-size: 11px; padding: 4px 10px; }
   #channel .presence, #channel .channel-notice { padding: 9px 14px; border-bottom: 1px solid var(--line); font-size: 11px; line-height: 1.9; color: var(--muted); }
   #channel .channel-notice b { color: #ff8a3d; }
-  #channel .paused-bar { display: flex; align-items: center; gap: 12px; padding: 9px 18px; border-bottom: 1px solid rgba(255,138,61,.35); background: rgba(255,138,61,.09); font-size: 12px; line-height: 1.45; }
-  #channel .paused-bar[hidden] { display: none; }
-  #channel .paused-bar span { flex: 1; color: var(--muted); }
-  #channel .paused-bar b { color: #ff8a3d; }
-  #channel .paused-bar button { background: var(--accent); border-color: var(--accent); color: #0a0c10; font-weight: 600; }
   #channel .msg.system .bubble { color: var(--muted); font-size: 11.5px; font-style: italic; }
   #channel .msg .deliveries { margin-top: 5px; line-height: 1.9; }
   #channel .pill.dl-pushed, #channel .pill.dl-read { color: #7fd69a; }
@@ -2009,7 +2004,7 @@ function setView(v, instant = false) {
 // The Channel view. Rooms, messages and presence come from marrowd for the selected project, and a
 // Server-Sent Events stream says which room changed so only that is refetched. Without the daemon
 // the server answers with the earlier ledger channel, shown read-only.
-let channelRooms = [], channelSelected = null, channelLive = false, channelNotice = "", channelPresence = [], channelTurns = 12, channelStream = null;
+let channelRooms = [], channelSelected = null, channelLive = false, channelNotice = "", channelPresence = [], channelStream = null;
 const channelDeliveries = {};   // message id → deliveries, from the receipts of what this person sent
 const channelUrl = (path = "", extra = "") => `/api/channel${path}?project=${encodeURIComponent(project)}${extra}`;
 const CHEVRON_RIGHT = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7.5 4.5 5 5.5-5 5.5"/></svg>`;
@@ -2020,7 +2015,7 @@ async function fetchChannelRooms() {
   let d = {};
   try { d = await (await fetch(channelUrl())).json(); } catch {}
   channelRooms = d.rooms || []; channelLive = !!d.daemon; channelNotice = d.daemon ? "" : (d.notice || "the daemon is not running");
-  channelPresence = d.presence || []; channelTurns = d.max_agent_turns || 12;
+  channelPresence = d.presence || [];
 }
 
 async function loadChannel() {
@@ -2097,23 +2092,22 @@ function renderChannelRooms() {
   const total = document.getElementById("room-total");
   if (total) total.textContent = q ? `${rooms.length} of ${channelRooms.length}` : `${channelRooms.length} rooms`;
   list.innerHTML = rooms.length ? rooms.map(r => `<button class="room${r.thread === channelSelected ? " on" : ""}" data-room="${esc(r.thread)}" aria-current="${r.thread === channelSelected ? "true" : "false"}">
-    <span class="room-title">${esc(r.topic || "Untitled room")}</span><span class="room-time">${r.paused ? `<span class="pill on">paused</span>` : r.closed ? `<span class="pill">closed</span>` : r.last_ts ? ago(r.last_ts) : ""}</span>
+    <span class="room-title">${esc(r.topic || "Untitled room")}</span><span class="room-time">${r.closed ? `<span class="pill">closed</span>` : r.last_ts ? ago(r.last_ts) : ""}</span>
     <span class="room-preview">${esc(r.last != null ? r.last : `${r.last_from || "agent"}: ${r.last_body || ""}`)}</span><span class="room-count">${r.message_count || 0}&nbsp; ${CHEVRON_RIGHT}</span>
   </button>`).join("") : `<div class="empty" style="height:180px">${q ? `No rooms match “${esc(q)}”.` : "No rooms yet."}</div>`;
   list.querySelectorAll(".room").forEach(row => row.onclick = () => openChannel(row.dataset.room));
 }
 
-// The parts of an open room that change without a new message: who is in it, and the loop guard.
+// The parts of an open room that change without a new message: who is in it, open or closed.
 function renderRoomState() {
   const room = channelRooms.find(r => r.thread === channelSelected);
   if (!room) return;
-  const sub = document.getElementById("channel-sub"), bar = document.getElementById("channel-paused");
+  const sub = document.getElementById("channel-sub");
   const participants = room.participants || [];
   const people = participants.length
     ? participants.slice(0, 3).join(", ") + (participants.length > 3 ? ` +${participants.length - 3}` : "")
     : "No participants yet";
   if (sub) sub.textContent = `${people} · ${room.message_count || 0} messages${room.closed ? " · closed by its agents, a post from you reopens it" : ""}`;
-  if (bar) bar.hidden = !room.paused;
 }
 
 async function openChannel(thread, mobile = true) {
@@ -2123,12 +2117,10 @@ async function openChannel(thread, mobile = true) {
   if (!panel) return;
   if (mobile) document.getElementById("channel").classList.add("thread-open");
   const room = channelRooms.find(r => r.thread === thread) || {};
-  panel.innerHTML = `<div><div class="conversation-head"><button class="back" aria-label="Back to rooms">${CHEVRON_LEFT}</button><div><h2>${esc(room.topic || "Untitled room")}</h2><p id="channel-sub"></p></div></div>
-    <div class="paused-bar" id="channel-paused" role="status" hidden><span><b>Paused by the loop guard</b> — ${channelTurns} agent turns without a human. Agents in this room will not wake each other until you resume it or post here.</span><button id="channel-resume">Resume</button></div></div>
+  panel.innerHTML = `<div><div class="conversation-head"><button class="back" aria-label="Back to rooms">${CHEVRON_LEFT}</button><div><h2>${esc(room.topic || "Untitled room")}</h2><p id="channel-sub"></p></div></div></div>
     <div class="messages" id="channel-messages"><div class="skeleton" style="height:58px;max-width:680px"></div></div>
     ${channelLive ? `<form class="composer" id="channel-composer"><label class="composer-to">To <select id="channel-to" aria-label="Who this message is for">${recipientOptions(true)}</select></label><div class="composer-box"><textarea id="channel-reply" rows="1" maxlength="8000" placeholder="Message as human…" aria-label="Message this room"></textarea><button aria-label="Send message" title="Send (⌘/Ctrl + Enter)">${SEND_ICON}</button></div></form>` : `<div></div>`}`;
   panel.querySelector(".back").onclick = () => document.getElementById("channel").classList.remove("thread-open");
-  document.getElementById("channel-resume").onclick = resumeRoom;
   renderRoomState();
   const form = document.getElementById("channel-composer"), input = document.getElementById("channel-reply");
   if (form) {
@@ -2179,14 +2171,6 @@ async function sendChannelReply() {
     await refreshChannel(); await refreshMessages(true);
   } catch (e) { toast(e.message || "couldn't send the message"); }
   input.disabled = false; input.focus();
-}
-
-async function resumeRoom() {
-  try {
-    await channelPost("/resume", { thread: channelSelected });
-    toast("room resumed");
-    await refreshChannel(); await refreshMessages();
-  } catch (e) { toast(e.message || "couldn't resume the room"); }
 }
 
 function newRoom() {

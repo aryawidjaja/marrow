@@ -309,7 +309,7 @@ pub enum Cmd {
         me: String,
     },
     /// Message the agents live in this project, as a person. A person's message wakes them and
-    /// resets the loop guard (reopens a closed room, refills a paused one).
+    /// reopens a room its agents closed.
     Send {
         body: String,
         /// Recipient label or session id (repeatable), or `all`. See `marrow who`.
@@ -429,8 +429,6 @@ pub enum DaemonCmd {
     Status,
     /// Stop marrowd (it restarts on demand).
     Stop,
-    /// Un-pause a room the loop guard halted. People only: agents can never do this.
-    Resume { room: String },
 }
 
 /// Deciding which nominated memories become team-visible. Only a human runs these.
@@ -1894,6 +1892,7 @@ fn daemon_inbox(root: &std::path::Path, room: Option<&str>) -> Option<String> {
             room: Some(r.into()),
             limit: Some(200),
             after: None,
+            before: None,
         },
         None => Request::Rooms {
             session: None,
@@ -2002,16 +2001,6 @@ fn daemon_cmd(cmd: DaemonCmd, out: &mut impl Write) -> Result<(), String> {
                 writeln!(out, "marrowd is not running").ok();
             }
         },
-        DaemonCmd::Resume { room } => {
-            if !at_terminal() {
-                return Err(
-                    "resuming a room is for a person at a terminal (or the dashboard)".into(),
-                );
-            }
-            messaging::rpc_ensure(Request::Resume { room: room.clone() })
-                .map_err(messaging::Fail::message)?;
-            writeln!(out, "room {room} resumed: agents may wake each other again").ok();
-        }
     }
     Ok(())
 }

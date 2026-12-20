@@ -1,12 +1,13 @@
 //! The daemon's SQLite store: sessions, rooms, members, messages, per-session cursors, deliveries.
-//! WAL + `synchronous=NORMAL`; one transaction per logical write (done by the callers); bounded by
-//! [`retain`] (30 days, 20k messages per project) with incremental vacuum.
+//! WAL + `synchronous=NORMAL`; one transaction per logical write (done by the callers). Messages
+//! are kept for good: what agents said to each other is project context, so nothing here ever
+//! deletes it ([`retain`] only clears rows that hold no message).
 
 use rusqlite::{params, Connection};
 use std::path::Path;
 
+/// An empty room (one that never got a message) is dropped after this long.
 pub const RETAIN_DAYS: i64 = 30;
-pub const RETAIN_PER_PROJECT: i64 = 20_000;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
@@ -145,39 +146,19 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
          PRAGMA busy_timeout=2000;",
     )?;
     conn.execute_batch(SCHEMA)?;
+    // Older versions paused a room after 12 agent turns without a person. That limit is gone, so
+    // a room it paused simply carries on.
+    conn.execute("UPDATE rooms SET paused = 0 WHERE paused = 1", [])?;
     Ok(conn)
 }
 
-/// Drop messages older than [`RETAIN_DAYS`] and beyond [`RETAIN_PER_PROJECT`] per project, their
-/// deliveries, and rooms left empty and stale; then hand freed pages back to the OS.
-/// Returns the number of messages deleted.
-pub fn retain(conn: &mut Connection, now: i64) -> rusqlite::Result<usize> {
+/// Housekeeping that never touches a message: rooms that stayed empty for [`RETAIN_DAYS`], and
+/// member, retired-session and cursor rows nothing refers to any more.
+// ponytail: messages grow without bound (a few hundred bytes each, so ~100 MB per 300k); archive
+// old rooms to the project's .marrow/ if a real store ever gets that large.
+pub fn retain(conn: &mut Connection, now: i64) -> rusqlite::Result<()> {
     let cutoff = now - RETAIN_DAYS * 86_400;
     let tx = conn.transaction()?;
-    let mut n = tx.execute("DELETE FROM messages WHERE ts < ?1", params![cutoff])?;
-    let projects: Vec<String> = {
-        let mut st =
-            tx.prepare("SELECT project FROM messages GROUP BY project HAVING COUNT(*) > ?1")?;
-        let rows = st.query_map(params![RETAIN_PER_PROJECT], |r| r.get(0))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    for p in projects {
-        n += tx.execute(
-            "DELETE FROM messages WHERE project = ?1 AND id <= (
-                SELECT id FROM messages WHERE project = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
-            params![p, RETAIN_PER_PROJECT],
-        )?;
-    }
-    if n > 0 {
-        tx.execute(
-            "DELETE FROM deliveries WHERE msg_id NOT IN (SELECT id FROM messages)",
-            [],
-        )?;
-        tx.execute(
-            "DELETE FROM relay_msgs WHERE msg_id NOT IN (SELECT id FROM messages)",
-            [],
-        )?;
-    }
     tx.execute(
         "DELETE FROM rooms WHERE last_ts < ?1 AND room NOT IN (SELECT DISTINCT room FROM messages)",
         params![cutoff],
@@ -196,11 +177,7 @@ pub fn retain(conn: &mut Connection, now: i64) -> rusqlite::Result<usize> {
             AND session NOT IN (SELECT session FROM retired)",
         [],
     )?;
-    tx.commit()?;
-    if n > 0 {
-        conn.execute_batch("PRAGMA incremental_vacuum;")?;
-    }
-    Ok(n)
+    tx.commit()
 }
 
 #[cfg(test)]
@@ -235,32 +212,34 @@ mod tests {
     }
 
     #[test]
-    fn retention_drops_old_and_caps_per_project() {
+    fn retention_never_deletes_a_message() {
         let t = tempfile::tempdir().unwrap();
-        let mut c = open(&t.path().join("d.db")).unwrap();
-        let now = 100 * 86_400;
+        let path = t.path().join("d.db");
+        let mut c = open(&path).unwrap();
+        let now = 1000 * 86_400;
         c.execute_batch("BEGIN").unwrap();
-        insert(&c, "p", now - 31 * 86_400);
-        for _ in 0..(RETAIN_PER_PROJECT + 5) {
+        insert(&c, "p", now - 400 * 86_400);
+        for _ in 0..25_000 {
             insert(&c, "p", now);
         }
-        insert(&c, "q", now);
         c.execute_batch("COMMIT").unwrap();
-        let n = retain(&mut c, now).unwrap();
-        assert_eq!(n, 6);
-        let left: i64 = c
-            .query_row("SELECT COUNT(*) FROM messages WHERE project='p'", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(left, RETAIN_PER_PROJECT);
-        let orphans: i64 = c
-            .query_row(
-                "SELECT COUNT(*) FROM deliveries WHERE msg_id NOT IN (SELECT id FROM messages)",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(orphans, 0);
+        c.execute(
+            "INSERT INTO rooms (room, project, created_at, last_ts, paused) VALUES ('r', 'p', 0, ?1, 1)",
+            params![now - 400 * 86_400],
+        )
+        .unwrap();
+        retain(&mut c, now).unwrap();
+        let count =
+            |c: &Connection, sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM messages"), 25_001);
+        assert_eq!(
+            count(&c, "SELECT COUNT(*) FROM rooms"),
+            1,
+            "a room with messages stays"
+        );
+        // A room the old turn budget paused is open again after the upgrade.
+        drop(c);
+        let c = open(&path).unwrap();
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM rooms WHERE paused = 1"), 0);
     }
 }

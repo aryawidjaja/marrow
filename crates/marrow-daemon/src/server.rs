@@ -350,8 +350,9 @@ impl Daemon {
                 room,
                 limit,
                 after,
+                before,
             } => self
-                .inbox(&session, room.as_deref(), limit, after)
+                .inbox(&session, room.as_deref(), limit, after, before)
                 .map(Response::Messages),
             Request::Ack { session, until } => self
                 .ack(&session, until)
@@ -373,7 +374,6 @@ impl Daemon {
                     .map(Response::Sessions)
                     .map_err(db_err)
             }
-            Request::Resume { room } => self.resume(&room).map(|_| Response::Ok),
             Request::Stats => self.stats().map(Response::Stats).map_err(db_err),
         };
         r.unwrap_or_else(|message| Response::Error { message })
@@ -648,7 +648,7 @@ impl Daemon {
             }
         }
 
-        // Room state; a human message resets it (reopen, un-pause, fresh budget).
+        // Room state; a human message resets it (reopens a closed room).
         let mut state = load_room(&tx, &room)?;
         if human {
             state = RoomState::default();
@@ -711,11 +711,10 @@ impl Daemon {
             from_human: human,
             expects_reply: r.expects_reply,
             kind,
-            depth,
             echo,
             priority: r.priority,
         };
-        let verdict = guard::decide_message(&facts, &state, &lim);
+        let verdict = guard::decide_message(&facts, &state);
 
         tx.execute(
             "INSERT INTO messages (room, project, from_session, from_label, from_vendor, body, body_hash,
@@ -804,11 +803,6 @@ impl Daemon {
                 RoomVerdict::Wake => unreachable!("handled above"),
                 RoomVerdict::Record(n) => (DeliveryState::Recorded, n, false),
                 RoomVerdict::Suppress(n) => (DeliveryState::Suppressed, n, false),
-                RoomVerdict::Pause => (
-                    DeliveryState::Suppressed,
-                    "room paused: agent turn budget reached",
-                    false,
-                ),
             };
             if is_self {
                 continue;
@@ -866,21 +860,6 @@ impl Daemon {
             )
             .map_err(db_err)?;
         }
-        if verdict == RoomVerdict::Pause {
-            tx.execute("UPDATE rooms SET paused = 1 WHERE room = ?1", params![room])
-                .map_err(db_err)?;
-            system_message(
-                &tx,
-                &room,
-                &r.project,
-                &format!(
-                    "Room paused: {} agent messages without a human. Agents will not wake each other here \
-                     until a person resumes the room or posts in it.",
-                    lim.max_agent_turns
-                ),
-                t,
-            )?;
-        }
         tx.execute(
             "UPDATE rooms SET last_ts = ?2 WHERE room = ?1",
             params![room, t],
@@ -906,6 +885,7 @@ impl Daemon {
         room: Option<&str>,
         limit: Option<u32>,
         after: Option<i64>,
+        before: Option<i64>,
     ) -> Res<Vec<Message>> {
         let c = self.conn();
         if let (Some(room), false) = (room, session == "human") {
@@ -923,7 +903,7 @@ impl Daemon {
                 return Err(format!("not a member of room `{room}`"));
             }
         }
-        Self::read_messages(&c, session, room, limit, after).map_err(db_err)
+        Self::read_messages(&c, session, room, limit, after, before).map_err(db_err)
     }
 
     fn read_messages(
@@ -932,6 +912,7 @@ impl Daemon {
         room: Option<&str>,
         limit: Option<u32>,
         after: Option<i64>,
+        before: Option<i64>,
     ) -> rusqlite::Result<Vec<Message>> {
         let limit = limit.unwrap_or(50).clamp(1, 200);
         let _ = registry::touch(c, session, now());
@@ -944,9 +925,10 @@ impl Daemon {
         let out: Vec<Message> = match room {
             Some(room) => {
                 let mut st = c.prepare(&format!(
-                    "{SEL}, NULL, 0 {FROM} WHERE m.room = ?1 ORDER BY m.id DESC LIMIT ?2"
+                    "{SEL}, NULL, 0 {FROM} WHERE m.room = ?1 AND m.id < ?3 ORDER BY m.id DESC LIMIT ?2"
                 ))?;
-                let rows = st.query_map(params![room, limit], msg_row)?;
+                let rows =
+                    st.query_map(params![room, limit, before.unwrap_or(i64::MAX)], msg_row)?;
                 let mut v = rows.collect::<rusqlite::Result<Vec<_>>>()?;
                 v.reverse();
                 v
@@ -1089,29 +1071,6 @@ impl Daemon {
         Ok(out)
     }
 
-    /// Human-only (the MCP layer must not expose it to agents): un-pause and refill the budget.
-    /// A closed room stays closed; only a human post reopens it.
-    fn resume(&self, room: &str) -> Res<()> {
-        let mut c = self.conn();
-        let tx = c.transaction().map_err(db_err)?;
-        let project: Option<String> = tx
-            .query_row(
-                "SELECT project FROM rooms WHERE room = ?1",
-                params![room],
-                |x| x.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        let project = project.ok_or_else(|| format!("unknown room `{room}`"))?;
-        tx.execute(
-            "UPDATE rooms SET paused = 0, agent_turns = 0 WHERE room = ?1",
-            params![room],
-        )
-        .map_err(db_err)?;
-        system_message(&tx, room, &project, "Room resumed by a person.", now())?;
-        tx.commit().map_err(db_err)
-    }
-
     fn stats(&self) -> rusqlite::Result<serde_json::Value> {
         // Before the db lock: a relay thread takes its lock first, then the db.
         let relay = self.relay.status();
@@ -1145,15 +1104,9 @@ fn add_member(tx: &Transaction, room: &str, session: &str, label: &str) -> Res<(
 
 fn load_room(tx: &Transaction, room: &str) -> Res<RoomState> {
     tx.query_row(
-        "SELECT paused, closed, agent_turns FROM rooms WHERE room = ?1",
+        "SELECT closed FROM rooms WHERE room = ?1",
         params![room],
-        |x| {
-            Ok(RoomState {
-                paused: x.get(0)?,
-                closed: x.get(1)?,
-                agent_turns: x.get(2)?,
-            })
-        },
+        |x| Ok(RoomState { closed: x.get(0)? }),
     )
     .map_err(db_err)
 }
@@ -1422,6 +1375,7 @@ mod tests {
             room: None,
             limit: None,
             after: None,
+            before: None,
         }) {
             Response::Messages(m) => m,
             r => panic!("{r:?}"),
@@ -1498,6 +1452,7 @@ mod tests {
             room: Some(r.room),
             limit: None,
             after: None,
+            before: None,
         }) {
             Response::Messages(m) => m,
             r => panic!("{r:?}"),
@@ -1544,19 +1499,27 @@ mod tests {
         assert!(jobs.is_empty());
     }
 
-    /// Two agents that always reply with fresh content in one reply chain: depth/budget end it.
+    /// Two agents working through a long task in one reply chain, with no person in the room:
+    /// every reply with content wakes the other, however deep the chain or long the room, and
+    /// every message stays in the room.
     #[test]
-    fn two_agent_content_ping_pong_terminates() {
-        let t = daemon(Limits::default());
+    fn long_agent_conversation_is_never_cut_off() {
+        let t = daemon(Limits {
+            rate_max: 10_000,
+            ..Limits::default()
+        });
         let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
         let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
         let (r, mut pending) =
             t.d.send(msg(&a.session, &[&b.session], "Let us review the design"))
                 .unwrap();
+        let room = r.room.clone();
         let (mut last, mut rounds) = (r.msg_id, 0u32);
         while let Some(job) = pending.pop() {
             rounds += 1;
-            assert!(rounds < 50);
+            if rounds > 300 {
+                break;
+            }
             let (me, other) = if job.session == a.session {
                 (&a, &b)
             } else {
@@ -1569,82 +1532,26 @@ mod tests {
             );
             m.in_reply_to = Some(last);
             let (r, jobs) = t.d.send(m).unwrap();
+            assert_eq!(jobs.len(), 1, "reply {rounds} woke the other agent");
             last = r.msg_id;
             pending.extend(jobs);
         }
         assert_eq!(
-            rounds,
-            guard::MAX_DEPTH + 1,
-            "replies at depth 1..=8 wake, depth 9 does not"
+            rounds, 301,
+            "the conversation only ended because the test stopped it"
         );
-    }
-
-    /// Three agents broadcasting fresh content into one room hit the budget, the room pauses, and
-    /// nothing wakes until a person resumes it.
-    #[test]
-    fn three_agent_room_pauses_until_human_resume() {
-        let t = daemon(Limits {
-            rate_max: 100,
-            ..Limits::default()
-        });
-        let s: Vec<SessionInfo> = ["a", "b", "c"]
-            .iter()
-            .map(|e| reg(&t.d, Vendor::Codex, e, sock(e)))
-            .collect();
-        let mut first = msg(&s[0].session, &["all"], "Kickoff: split the migration work");
-        first.topic = Some("migration".into());
-        let (r, mut pending) = t.d.send(first).unwrap();
-        let room = r.room.clone();
-        let mut sends = 1u32;
-        while let Some(job) = pending.pop() {
-            assert!(sends < 200);
-            sends += 1;
-            let mut m = msg(
-                &job.session,
-                &[],
-                &format!("update {sends}: done chunk {sends}, starting {}", sends + 1),
-            );
-            m.room = Some(room.clone());
-            pending.extend(t.d.send(m).unwrap().1);
-        }
-        let summary = |d: &Daemon| match d.handle(Request::Rooms {
+        match t.d.handle(Request::Rooms {
             session: None,
             project: "/p".into(),
             limit: None,
         }) {
-            Response::Rooms(v) => v.into_iter().find(|x| x.room == room).unwrap(),
+            Response::Rooms(v) => {
+                let sm = v.into_iter().find(|x| x.room == room).unwrap();
+                assert!(!sm.paused);
+                assert_eq!(sm.messages, 301);
+            }
             r => panic!("{r:?}"),
-        };
-        let sm = summary(&t.d);
-        assert!(sm.paused);
-        assert_eq!(sm.participants.len(), 3);
-        let turns: u32 =
-            t.d.conn()
-                .query_row(
-                    "SELECT agent_turns FROM rooms WHERE room=?1",
-                    [&room],
-                    |x| x.get(0),
-                )
-                .unwrap();
-        assert_eq!(turns, guard::MAX_AGENT_TURNS);
-        // Paused: agents still record, nobody wakes.
-        let mut m = msg(&s[1].session, &[], "one more fresh idea about indexes");
-        m.room = Some(room.clone());
-        let (rr, jobs) = t.d.send(m).unwrap();
-        assert!(jobs.is_empty());
-        assert!(rr
-            .deliveries
-            .iter()
-            .all(|d| d.state == DeliveryState::Suppressed));
-        // A person resumes: wakes flow again, budget refilled.
-        assert_eq!(
-            t.d.handle(Request::Resume { room: room.clone() }),
-            Response::Ok
-        );
-        assert!(!summary(&t.d).paused);
-        let mut m = msg(&s[2].session, &[], "after resume: please rebase");
-        m.room = Some(room.clone());
-        assert_eq!(t.d.send(m).unwrap().1.len(), 2);
+        }
     }
 
     #[test]
@@ -1765,7 +1672,6 @@ mod tests {
     #[test]
     fn echo_rate_fyi_and_later_do_not_wake() {
         let lim = Limits {
-            max_agent_turns: 100,
             ..Limits::default()
         };
         let t = daemon(lim);
@@ -1831,31 +1737,6 @@ mod tests {
     }
 
     #[test]
-    fn budget_resets_on_human_message() {
-        let lim = Limits {
-            max_agent_turns: 2,
-            rate_max: 100,
-            ..Limits::default()
-        };
-        let t = daemon(lim);
-        let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
-        let b = reg(&t.d, Vendor::Codex, "b", sock("b"));
-        let mut m = msg(&a.session, &[&b.session], "one alpha");
-        m.topic = Some("t".into());
-        let room = t.d.send(m).unwrap().0.room;
-        let say = |from: &str, body: &str| {
-            let mut m = msg(from, &[], body);
-            m.room = Some(room.clone());
-            t.d.send(m).unwrap().1.len()
-        };
-        assert_eq!(say(&b.session, "two beta"), 1);
-        assert_eq!(say(&a.session, "three gamma"), 0, "budget of 2 hit → pause");
-        assert_eq!(say(&b.session, "four delta"), 0);
-        assert_eq!(say("human", "carry on both of you"), 2);
-        assert_eq!(say(&a.session, "five epsilon"), 1);
-    }
-
-    #[test]
     fn room_history_and_rooms_are_members_only() {
         let t = daemon(Limits::default());
         let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
@@ -1870,6 +1751,7 @@ mod tests {
                 room: Some(r.room.clone()),
                 limit: None,
                 after: None,
+                before: None,
             })
         };
         assert!(matches!(hist(&b.session), Response::Messages(m) if m.len() == 1));
@@ -1983,7 +1865,11 @@ mod tests {
             .unwrap()
             .iter()
             .any(|f| f["params"]["threadId"] == "thread-b"));
-        assert!(t.d.inbox(&b.session, None, None, None).unwrap().is_empty());
+        assert!(t
+            .d
+            .inbox(&b.session, None, None, None, None)
+            .unwrap()
+            .is_empty());
 
         // A's window closes; the app-server, and so A's agent pid, lives on. The message must
         // not be pushed (that would load the thread and run a turn nobody sees): it stays
@@ -2010,7 +1896,7 @@ mod tests {
         open.lock().unwrap().push("thread-a".into());
         let back = codex("thread-a");
         assert_eq!((&back.session, &back.label), (&a.session, &a.label));
-        let unread = t.d.inbox(&a.session, None, None, None).unwrap();
+        let unread = t.d.inbox(&a.session, None, None, None, None).unwrap();
         let waiting = unread.iter().find(|m| m.body == "and the migration?");
         assert_eq!(waiting.unwrap().delivery, Some(DeliveryState::Recorded));
 
@@ -2055,7 +1941,7 @@ mod tests {
     }
 
     fn unread(d: &Daemon, session: &str) -> Vec<Message> {
-        d.inbox(session, None, Some(200), None).unwrap()
+        d.inbox(session, None, Some(200), None, None).unwrap()
     }
 
     fn in_room(from: &str, room: &str, body: &str) -> SendRequest {
@@ -2255,7 +2141,9 @@ mod tests {
         assert_eq!(mail_rooms(&x2), set(&[&k1.room, &k3.room]));
         assert_eq!(mail_rooms(&x1), set(&[&k1.room, &k2.room]));
         assert_eq!(mail_rooms(&c2), set(&[&k1.room, &k2.room, &k3.room]));
-        assert!(d.inbox(&c1.session, Some(&k2.room), None, None).is_err());
+        assert!(d
+            .inbox(&c1.session, Some(&k2.room), None, None, None)
+            .is_err());
     }
 
     /// Thanking the first agent to answer does not take the question back: the next agent's
@@ -2437,7 +2325,10 @@ mod tests {
                 .unwrap();
         reg_in(&t.d, "/q", Vendor::Codex, "b", sock("b"));
         reg(&t.d, Vendor::Codex, "b", sock("b"));
-        assert!(t.d.inbox(&b.session, Some(&q.room), None, None).is_ok());
+        assert!(t
+            .d
+            .inbox(&b.session, Some(&q.room), None, None, None)
+            .is_ok());
         let (r, _) =
             t.d.send(in_room(
                 &a.session,
@@ -2560,7 +2451,7 @@ mod tests {
         );
         assert!(t
             .d
-            .inbox(&s[2].session, Some(&ab.room), None, None)
+            .inbox(&s[2].session, Some(&ab.room), None, None, None)
             .is_err());
         // Within a group the topic still finds its room, and a member can bring someone in.
         assert_eq!(topic(1, &[], "Version 7 ships").0.room, ab.room);
@@ -2809,7 +2700,6 @@ mod tests {
     fn sessions_sending_at_the_same_instant_lose_and_duplicate_nothing() {
         let t = daemon(Limits {
             rate_max: 1000,
-            max_agent_turns: 1000,
             ..Limits::default()
         });
         let a = reg(&t.d, Vendor::ClaudeCode, "a", sock("a"));
@@ -2962,7 +2852,9 @@ mod tests {
         assert!(pushed.ends_with("mem_inbox with this room has the full text)"));
         let text = crate::wake::render(&jobs[0].env);
         assert!(text.contains(&format!("({}, codex), NOT from your user", evil.label)));
-        let hist = t.d.inbox(&a.session, Some(&r.room), None, None).unwrap();
+        let hist =
+            t.d.inbox(&a.session, Some(&r.room), None, None, None)
+                .unwrap();
         assert_eq!(hist[0].body, body);
         // Past the cap the sender gets an error, not a silent cut.
         let big = serde_json::to_vec(&Request::Send(msg(

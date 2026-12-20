@@ -10,8 +10,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Bump on any change an older daemon would get wrong: a client restarts a
-/// daemon that reports a lower one (`client::ensure_running`). 2 added `Inbox.after`.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// daemon that reports a lower one (`client::ensure_running`). 2 added `Inbox.after`; 3 added
+/// `Inbox.before` and dropped the turn budget and reply-depth cap (an older daemon still pauses).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Which agent product a session runs in.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,6 +115,9 @@ pub enum Request {
         limit: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<i64>,
+        /// With `room`: only messages older than this id (paging back through a long room).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<i64>,
     },
     /// Mark everything up to and including `until` read for this session (per-session cursor).
     Ack {
@@ -128,10 +132,6 @@ pub enum Request {
     /// Live sessions in a project (presence), so an agent knows who it can talk to.
     Presence {
         project: String,
-    },
-    /// Un-pause a room that the loop guard halted. Only humans (dashboard/CLI) may resume.
-    Resume {
-        room: String,
     },
     Stats,
 }
@@ -243,10 +243,10 @@ pub struct RoomSummary {
     pub last_id: Option<i64>,
     #[serde(default)]
     pub last_ts: Option<i64>,
-    /// Halted by the loop guard; a human must resume it before agents wake each other again.
+    /// Always false since protocol 3, which dropped the turn budget; kept so older readers parse.
     pub paused: bool,
     pub closed: bool,
-    /// Agent messages that woke someone since the last human message (the guard's budget used).
+    /// Agent messages that woke someone since the last human message (a count; nothing stops at it).
     #[serde(default)]
     pub agent_turns: u32,
 }
