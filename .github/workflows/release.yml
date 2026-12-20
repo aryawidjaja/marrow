@@ -283,7 +283,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p verify/proj && cd verify
-          unzip -oq ../marrow-mcp.mcpb
+          7z x -y -bso0 ../marrow-mcp.mcpb  # windows-latest no longer ships unzip
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
             '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
