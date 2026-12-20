@@ -33,6 +33,20 @@ pub const RETAIN_EVERY_SECS: i64 = 3600;
 /// The turn-boundary hook waits for its outcome instead of showing the message a second time.
 pub const WAKE_PENDING_SECS: i64 = 15;
 pub const IDLE_EXIT_SECS: i64 = 1800;
+/// How often held-back (rate-limited) wakes are retried.
+pub const HELD_WAKE_EVERY_SECS: u64 = 5;
+
+/// A wake carries at most `ENVELOPE_BODY_BYTES` of the body; the room keeps all of it.
+fn envelope_body(body: &str) -> String {
+    if body.len() > ENVELOPE_BODY_BYTES {
+        format!(
+            "{}\n(cut here: mem_inbox with this room has the full text)",
+            preview(body, ENVELOPE_BODY_BYTES)
+        )
+    } else {
+        body.to_string()
+    }
+}
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -132,7 +146,87 @@ impl Daemon {
                 });
         }
         *self.queue.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let d = Arc::downgrade(self);
+        let _ = std::thread::Builder::new()
+            .name("marrowd-held-wakes".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(HELD_WAKE_EVERY_SECS));
+                match d.upgrade() {
+                    Some(d) => d.enqueue(d.held_wakes(now())),
+                    None => return,
+                }
+            });
         self.relay_start();
+    }
+
+    /// Sends the wakes the per-pair rate limit held back, once the window allows. Without this a
+    /// quick exchange could strand an idle agent: its held message would wait for a turn that never
+    /// comes. One wake per (sender, recipient) pair, for the newest held message; the recipient's
+    /// turn boundary then delivers the rest.
+    pub fn held_wakes(&self, t: i64) -> Vec<WakeJob> {
+        let lim = self.limits;
+        let jobs = (|| -> rusqlite::Result<Vec<WakeJob>> {
+            let c = self.conn();
+            let held: Vec<(i64, String, String)> = c
+                .prepare(
+                    "SELECT MAX(msg_id), session, from_session FROM deliveries
+                     WHERE state = 'recorded' AND note = 'rate limited'
+                     GROUP BY session, from_session",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut jobs = Vec::new();
+            for (msg_id, session, from) in held {
+                let recent: u32 = c.query_row(
+                    "SELECT COUNT(*) FROM deliveries WHERE from_session = ?1 AND session = ?2 AND woke_at >= ?3",
+                    params![from, session, t - lim.rate_window_secs],
+                    |x| x.get(0),
+                )?;
+                if recent >= lim.rate_max {
+                    continue;
+                }
+                c.execute(
+                    "UPDATE deliveries SET note = 'held, then woken' WHERE session = ?1
+                     AND from_session = ?2 AND state = 'recorded' AND note = 'rate limited'",
+                    params![session, from],
+                )?;
+                let Some(s) = registry::get(&c, &session)? else {
+                    continue;
+                };
+                if s.wake == WakeAddress::HookOnly || !registry::is_alive(&s, t) {
+                    continue; // its turn boundary delivers it
+                }
+                c.execute(
+                    "UPDATE deliveries SET woke_at = ?3 WHERE msg_id = ?1 AND session = ?2",
+                    params![msg_id, session, t],
+                )?;
+                let env = c.query_row(
+                    "SELECT m.room, r.topic, m.from_label, m.from_vendor, m.body, m.expects_reply
+                     FROM messages m JOIN rooms r ON r.room = m.room WHERE m.id = ?1",
+                    params![msg_id],
+                    |x| {
+                        Ok(Envelope {
+                            msg_id,
+                            room: x.get(0)?,
+                            topic: x.get(1)?,
+                            from_label: x.get(2)?,
+                            from_vendor: enum_from(&x.get::<_, String>(3)?)
+                                .unwrap_or(Vendor::Other),
+                            body: envelope_body(&x.get::<_, String>(4)?),
+                            priority: Priority::Now,
+                            expects_reply: x.get(5)?,
+                        })
+                    },
+                )?;
+                jobs.push(WakeJob {
+                    session,
+                    addr: s.wake,
+                    env,
+                });
+            }
+            Ok(jobs)
+        })();
+        jobs.unwrap_or_default()
     }
 
     fn do_wake(&self, job: &WakeJob) -> WakeOutcome {
@@ -758,14 +852,7 @@ impl Daemon {
             topic,
             from_label: from_label.clone(),
             from_vendor,
-            body: if r.body.len() > ENVELOPE_BODY_BYTES {
-                format!(
-                    "{}\n(cut here: mem_inbox with this room has the full text)",
-                    preview(&r.body, ENVELOPE_BODY_BYTES)
-                )
-            } else {
-                r.body.clone()
-            },
+            body: envelope_body(&r.body),
             priority: r.priority,
             // An acknowledgement asks nothing, whatever the flag says.
             expects_reply: r.expects_reply && kind == MsgKind::Normal,
@@ -1710,6 +1797,14 @@ mod tests {
         assert!(jobs.is_empty());
         assert_eq!(r.deliveries[0].state, DeliveryState::Recorded);
         assert_eq!(r.deliveries[0].note.as_deref(), Some("rate limited"));
+        // Held, not stranded: once the window allows, b is woken for it, exactly once.
+        assert!(t.d.held_wakes(now()).is_empty());
+        let later = now() + lim.rate_window_secs + 1;
+        let held = t.d.held_wakes(later);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].session, b.session);
+        assert_eq!(held[0].env.body, "task overflow details");
+        assert!(t.d.held_wakes(later).is_empty());
         // An FYI wakes a only as the first answer to a's open question; the next one is quiet.
         // Later records.
         let fyi = |body: &str| {
