@@ -165,6 +165,24 @@ fn hooks_deliver_mid_turn_and_hold_the_turn_for_an_answer() {
     assert_eq!(marrow(root, &[&args[..], &["--wait", "3"]].concat()), "");
     assert!(t.elapsed() >= Duration::from_secs(3) && t.elapsed() < Duration::from_secs(6));
 
+    // A person reading a long room with `marrow inbox --room` gets all of it, not the last page.
+    let sent = say(
+        "vs-a",
+        &["--to", "codex-marrow-2", "--topic", "long", "long 0"],
+    );
+    let room = sent
+        .split_whitespace()
+        .nth(3)
+        .unwrap()
+        .trim_end_matches(':');
+    for i in 1..=400 {
+        let who = if i % 2 == 0 { "vs-a" } else { "vs-b" };
+        say(who, &["--room", room, &format!("long {i}")]);
+    }
+    let whole = marrow(root, &["inbox", "--room", room]);
+    assert_eq!(whole.matches("> long ").count(), 401, "{whole}");
+    assert!(whole.contains("> long 0\n") && whole.contains("> long 400\n"));
+
     stop_tx.write_all(b"x").unwrap();
     srv.join().unwrap();
     let _ = app_server.kill();

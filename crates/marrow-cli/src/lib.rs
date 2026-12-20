@@ -1886,26 +1886,47 @@ fn hook_payload() -> serde_json::Value {
 /// daemon is unavailable (the ledger channel answers instead).
 fn daemon_inbox(root: &std::path::Path, room: Option<&str>) -> Option<String> {
     let project = messaging::project_key(root);
-    let req = match room {
-        Some(r) => Request::Inbox {
+    let Some(r) = room else {
+        return Some(
+            match messaging::rpc_ensure(Request::Rooms {
+                session: None,
+                project,
+                limit: Some(20),
+            }) {
+                Err(messaging::Fail::Unavailable(_)) => return None,
+                Err(e) => format!("error: {}\n", e.message()),
+                Ok(Response::Rooms(r)) => messaging::render_rooms(&r),
+                Ok(r) => format!("unexpected daemon reply: {r:?}\n"),
+            },
+        );
+    };
+    // The whole room, however long: page back 200 at a time.
+    const PAGE: u32 = 200;
+    let mut all: Vec<marrow_daemon::protocol::Message> = Vec::new();
+    loop {
+        let req = Request::Inbox {
             session: "human".into(),
             room: Some(r.into()),
-            limit: Some(200),
+            limit: Some(PAGE),
             after: None,
-            before: None,
-        },
-        None => Request::Rooms {
-            session: None,
-            project,
-            limit: Some(20),
-        },
-    };
-    Some(match messaging::rpc_ensure(req) {
-        Err(messaging::Fail::Unavailable(_)) => return None,
-        Err(e) => format!("error: {}\n", e.message()),
-        Ok(Response::Rooms(r)) => messaging::render_rooms(&r),
-        Ok(Response::Messages(m)) => m
-            .iter()
+            before: all.first().map(|m| m.id),
+        };
+        match messaging::rpc_ensure(req) {
+            Err(messaging::Fail::Unavailable(_)) => return None,
+            Err(e) => return Some(format!("error: {}\n", e.message())),
+            Ok(Response::Messages(mut page)) => {
+                let more = page.len() as u32 == PAGE;
+                page.append(&mut all);
+                all = page;
+                if !more {
+                    break;
+                }
+            }
+            Ok(r) => return Some(format!("unexpected daemon reply: {r:?}\n")),
+        }
+    }
+    Some(
+        all.iter()
             .map(|m| {
                 use marrow_daemon::wake::{one_line, quote};
                 // Bodies are untrusted: no escape sequences reach the terminal.
@@ -1917,8 +1938,7 @@ fn daemon_inbox(root: &std::path::Path, room: Option<&str>) -> Option<String> {
                 )
             })
             .collect(),
-        Ok(r) => format!("unexpected daemon reply: {r:?}\n"),
-    })
+    )
 }
 
 fn session_cmd(
