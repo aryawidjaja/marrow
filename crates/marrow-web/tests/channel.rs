@@ -141,7 +141,8 @@ fn channel_is_served_from_the_daemon() {
         post(root, "/api/channel/send", json!({ "body": "x" })).0,
         500
     );
-    assert_eq!(post(root, "/api/channel/resume", json!({})).0, 500);
+    // Nothing pauses a room any more, so there is nothing to resume.
+    assert_eq!(post(root, "/api/channel/resume", json!({})).0, 404);
 
     // A person starts a room: addressed to everyone, with a delivery per agent.
     let (status, sent) = post(

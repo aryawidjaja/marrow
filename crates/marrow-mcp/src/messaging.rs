@@ -70,12 +70,12 @@ pub fn definitions() -> Vec<Value> {
             },
             "required": ["room", "body"]
         })),
-        def("mem_inbox", "Unread messages addressed to you: one line each, bodies cut at 300 chars. Pass `room` for its history (newest in full, older one line each), or ack=true once you have handled them.", json!({
+        def("mem_inbox", "Your unread messages, one line each. `room`: its history (id: one in full; before: older). ack=true once handled.", json!({
             "type": "object",
             "properties": {
                 "room": {"type": "string"},
-                "id": {"type": "integer", "description": "with room: that message in full"},
-                "before": {"type": "integer", "description": "with room: older page, before this id"},
+                "id": {"type": "integer"},
+                "before": {"type": "integer"},
                 "ack": {"type": "boolean"}
             }
         })),

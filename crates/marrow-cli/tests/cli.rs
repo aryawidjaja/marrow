@@ -749,17 +749,6 @@ fn share_queue_approve_reject_grant_revoke_and_audit() {
 }
 
 #[test]
-fn without_a_terminal_the_cli_is_not_a_human() {
-    use std::io::IsTerminal;
-    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        return; // run interactively: a person is at the terminal
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let e = err(dir.path(), &["daemon", "resume", "r_x"]);
-    assert!(e.contains("terminal"), "{e}");
-}
-
-#[test]
 fn handover_brief_is_cited_deterministic_and_filtered_for_its_recipient() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
